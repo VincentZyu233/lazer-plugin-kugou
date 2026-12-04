@@ -644,6 +644,8 @@ function catalog.playlistSongs(args)
             table.insert(songs, s)
           end
         end
+        -- 酷狗云端接口默认按添加时间正序返回，反转为最新添加在前以对齐官方客户端
+        models.reverseList(songs)
         transport.debugLog("catalog.playlistSongs hit private list songs=" .. tostring(#songs))
         return songs
       end

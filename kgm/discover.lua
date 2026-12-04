@@ -272,6 +272,9 @@ function discover.favorites(args)
     end
   end
 
+  -- 酷狗云端“我喜欢”默认按添加时间正序返回，反转为最新收藏在前
+  models.reverseList(songs)
+
   transport.debugLog("discover.favorites done songs=" .. tostring(#songs))
   return songs
 end

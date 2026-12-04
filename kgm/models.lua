@@ -384,4 +384,14 @@ function models.comment(raw)
   }
 end
 
+-- 原地反转数组顺序（用于将按添加时间正序返回的歌单调整为最新添加在前）
+function models.reverseList(list)
+  if type(list) ~= "table" then return list end
+  local n = #list
+  for i = 1, math.floor(n / 2) do
+    list[i], list[n - i + 1] = list[n - i + 1], list[i]
+  end
+  return list
+end
+
 return models
