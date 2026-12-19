@@ -299,7 +299,8 @@ local function canEdit(raw, session, fresh)
   if not mine and creator ~= "" and creator ~= "0" then return false end
   local gid = models.collectionGid(raw.list_create_gid)
   local global = models.collectionGid(raw.global_collection_id)
-  if fresh and tonumber(raw.is_def or 0) == 0 and not raw.isFavorites then
+  if fresh then
+    if tonumber(raw.is_def or 0) ~= 0 or raw.isFavorites then return false end
     if fresh.gid and ((gid and gid ~= fresh.gid) or (global and global ~= fresh.gid)) then
       return false
     end

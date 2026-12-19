@@ -18,6 +18,14 @@ end
 
 local validId = models.positiveId
 
+local function newId(before, id)
+  return validId(id) and (id ~= "2" or before.likeId) and not before.byId[id]
+end
+
+local function rememberCreation(session, id, gid)
+  justCreated = { session = session, uid = session.userId, id = id, gid = gid, at = host.now() }
+end
+
 -- 只有本次会话刚刚创建、创建前不存在的数字 ID 才能暂时补足同步中的字段。
 local function recentCreation(session, id)
   if justCreated and justCreated.session == session and justCreated.uid == session.userId
@@ -38,7 +46,7 @@ end
 local function loadLists(session)
   local pinned, created, subscribed, byId = {}, {}, {}, {}
   local albums, albumIds, gids, subscriptions = {}, {}, {}, {}
-  local coverInfo = {}
+  local coverInfo, gidsById = {}, {}
   local likeId
   local count, total = 0, nil
   local started = host.now()
@@ -61,11 +69,15 @@ local function loadLists(session)
       end
       local id = tostring(raw.listid)
       if not byId[id] then
-        local item = models.playlist(raw, session, recentCreation(session, id))
+        local fresh = recentCreation(session, id)
+        local item = models.playlist(raw, session, fresh)
+        -- 明确的归属冲突会撤销临时资格，即使下一次响应又漏掉了这份歌单。
+        if fresh and not item.writable then justCreated = nil end
         byId[id] = item
         count = count + 1
         local albumId = models.savedAlbumId(raw)
         local gid = models.collectionGid(raw.list_create_gid)
+        gidsById[id] = gid or models.collectionGid(raw.global_collection_id)
         if albumId then
           item.writable = false
           if not albumIds[albumId] then
@@ -98,7 +110,7 @@ local function loadLists(session)
       return {
         userId = session.userId, session = session, items = pinned, byId = byId,
         albums = albums, albumIds = albumIds, gids = gids, subscriptions = subscriptions,
-        likeId = likeId, coverInfo = coverInfo
+        likeId = likeId, coverInfo = coverInfo, created = created, gidsById = gidsById
       }
     end
     -- 避免同一页被重复返回，或将中途截断的列表当作完整结果。
@@ -237,11 +249,8 @@ function playlists.create(args)
     or (info.status and tonumber(info.status) ~= 1)
     or (info.is_pri and tonumber(info.is_pri) ~= private) then return failure(409) end
   local id = tostring(info.listid or data.listid or "")
-  if validId(id) and (id ~= "2" or before.likeId) and not before.byId[id] then
-    justCreated = {
-      session = session, uid = session.userId, id = id, at = host.now(),
-      gid = models.collectionGid(info.list_create_gid) or models.collectionGid(info.global_collection_id)
-    }
+  if newId(before, id) then
+    rememberCreation(session, id, models.collectionGid(info.list_create_gid) or models.collectionGid(info.global_collection_id))
     return { id = id, name = name, owner = session.userId, writable = true, isPublic = private == 0, songCount = 0 }
   end
   -- 不把全局 gid 当成用户 listid，也不按名称选中原有的同名歌单。
@@ -250,13 +259,16 @@ function playlists.create(args)
     local after, loadErr = current(session, true)
     if not after then return failure(loadErr) end
     local found
-    for _, item in ipairs(after.items) do
-      if not before.byId[item.id] and item.writable and item.name == name then
+    for _, item in ipairs(after.created) do
+      if newId(before, item.id) and item.name == name then
         if found then return failure(409) end
         found = item
       end
     end
-    if found then return found end
+    if found then
+      rememberCreation(session, found.id, after.gidsById[found.id])
+      return found
+    end
   end
   return failure(409)
 end
