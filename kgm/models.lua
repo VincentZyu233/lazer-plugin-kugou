@@ -7,7 +7,11 @@ function models.songMetadata(hash)
   return writeMetadata[string.lower(hash)]
 end
 
-local function rememberSong(hash, name, albumId, audioId)
+function models.clearSongMetadata()
+  writeMetadata, recent, cursor = {}, {}, 1
+end
+
+local function rememberSong(hash, name, albumId, audioId, coverUrl)
   local key = string.lower(hash)
   if not writeMetadata[key] then
     if recent[cursor] then writeMetadata[recent[cursor]] = nil end
@@ -18,7 +22,8 @@ local function rememberSong(hash, name, albumId, audioId)
   writeMetadata[key] = {
     name = name ~= "" and name or old.name,
     albumId = tonumber(albumId) or old.albumId,
-    audioId = tonumber(audioId) or old.audioId
+    audioId = tonumber(audioId) or old.audioId,
+    coverUrl = coverUrl or old.coverUrl
   }
 end
 
@@ -34,6 +39,22 @@ end
 function models.getAudioId(hash)
   if not hash or hash == "" then return nil end
   return models.songIdCache[string.lower(tostring(hash))]
+end
+
+-- Lua 的空字符串为真，逐个校验后再选取封面，避免空字段遮住后面的有效 URL。
+local function coverUrl(value)
+  if type(value) ~= "string" or value == "" then return nil end
+  local url = value:gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
+  if url:sub(1, 2) == "//" then url = "https:" .. url end
+  url = url:gsub("^http://", "https://")
+  if not url:find("^https://[^/ \t\r\n@?#]+/") or url:find("[ \t\r\n]") then return nil end
+  return (url:gsub("{size}", "400"))
+end
+
+function models.songCover(raw)
+  local trans = type(raw.trans_param) == "table" and raw.trans_param or {}
+  return coverUrl(raw.Image) or coverUrl(raw.AlbumImg) or coverUrl(raw.Img)
+    or coverUrl(raw.cover) or coverUrl(raw.sizable_cover) or coverUrl(trans.union_cover)
 end
 
 -- 歌曲实体转换
@@ -116,14 +137,7 @@ function models.song(raw)
   end
 
   -- 提取封面
-  local cover = raw.Image or raw.AlbumImg or raw.Img or raw.cover or raw.sizable_cover or ""
-  if (not cover or cover == "") and raw.trans_param and raw.trans_param.union_cover then
-    cover = raw.trans_param.union_cover
-  end
-  if cover and cover ~= "" then
-    cover = cover:gsub("^http://", "https://")
-    cover = cover:gsub("{size}", "400")
-  end
+  local cover = models.songCover(raw)
 
   -- 提取时长 (毫秒)
   local rawDuration = tonumber(raw.Duration or raw.duration or raw.timelength or raw.timelength_128 or raw.timelen or 0)
@@ -142,7 +156,7 @@ function models.song(raw)
   local albumName = raw.AlbumName or raw.album_name or (raw.albuminfo and raw.albuminfo.name) or ""
   local displayName = songName
   if #artists > 0 and songName ~= "" then displayName = artists[1].name .. " - " .. songName end
-  rememberSong(tostring(hash), displayName, albumId, audioId)
+  rememberSong(tostring(hash), displayName, albumId, audioId, cover)
 
   return {
     id = tostring(hash),
@@ -150,7 +164,7 @@ function models.song(raw)
     artists = artists,
     albumId = albumId,
     albumName = albumName,
-    coverUrl = (cover and cover ~= "") and cover or nil,
+    coverUrl = cover,
     durationMs = math.floor(durationMs or 0),
     starred = raw.starred == true
   }
@@ -191,13 +205,8 @@ end
 function models.album(raw)
   if not raw or type(raw) ~= "table" then return nil end
 
-  local cover = raw.sizable_cover or raw.cover or raw.pic or raw.img or ""
-  if cover and cover ~= "" then
-    cover = cover:gsub("^http://", "https://")
-    cover = cover:gsub("{size}", "400")
-    cover = cover:gsub("/240/", "/400/")
-    cover = cover:gsub("/150/", "/400/")
-  end
+  local cover = coverUrl(raw.sizable_cover) or coverUrl(raw.cover) or coverUrl(raw.pic) or coverUrl(raw.img)
+  if cover then cover = cover:gsub("/240/", "/400/"):gsub("/150/", "/400/") end
 
   local artists = {}
   local authors = raw.authors or raw.Singers or raw.singers
@@ -238,7 +247,7 @@ function models.album(raw)
     id = tostring(raw.album_id or raw.AlbumID or raw.albumid or raw.id or ""),
     title = tostring(raw.album_name or raw.AlbumName or raw.albumname or raw.name or "专辑"),
     artists = artists,
-    coverUrl = (cover and cover ~= "") and cover or nil,
+    coverUrl = cover,
     year = year,
     songCount = tonumber(raw.song_count or raw.songcount or raw.AudioCount or raw.count or 0),
     description = tostring(raw.intro or raw.short_intro or "")
@@ -296,12 +305,9 @@ end
 function models.playlist(raw, currentSession, fresh)
   if not raw or type(raw) ~= "table" then return nil end
 
-  local cover = raw.imgurl or raw.pic or raw.cover or raw.special_cover or raw.img or ""
-  if cover and cover ~= "" then
-    cover = cover:gsub("^http://", "https://")
-    cover = cover:gsub("{size}", "400")
-    cover = cover:gsub("/150/", "/400/")
-  end
+  local cover = coverUrl(raw.imgurl) or coverUrl(raw.pic) or coverUrl(raw.cover)
+    or coverUrl(raw.special_cover) or coverUrl(raw.img)
+  if cover then cover = cover:gsub("/150/", "/400/") end
 
   local id = currentSession and raw.listid or models.collectionGid(raw.gid)
     or models.collectionGid(raw.global_collection_id) or raw.specialid or raw.id or raw.listid
@@ -316,7 +322,7 @@ function models.playlist(raw, currentSession, fresh)
     id = tostring(id or ""),
     name = tostring(raw.specialname or raw.name or raw.title or "歌单"),
     description = tostring(raw.intro or raw.description or ""),
-    coverUrl = (cover and cover ~= "") and cover or nil,
+    coverUrl = cover,
     songCount = tonumber(raw.count or raw.m_count or raw.song_count or raw.songcount or raw.total or 0),
     owner = owner,
     writable = writable,

@@ -253,6 +253,7 @@ local favoriteSession, favoriteUser, favoriteList, favoriteIds
 function playlists.clear()
   snapshot, justCreated = nil, nil
   favoriteSession, favoriteUser, favoriteList, favoriteIds = nil, nil, nil, nil
+  models.clearSongMetadata()
 end
 
 local function favoriteMap(session, id)
