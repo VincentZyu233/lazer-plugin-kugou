@@ -1,6 +1,7 @@
 local models = require("kgm.models")
 local transport = require("kgm.transport")
 local auth = require("kgm.session")
+local covers = require("kgm.playlist_covers")
 
 local playlists = {}
 local pageSize = 100
@@ -37,6 +38,7 @@ end
 local function loadLists(session)
   local pinned, created, subscribed, byId = {}, {}, {}, {}
   local albums, albumIds, gids, subscriptions = {}, {}, {}, {}
+  local coverInfo = {}
   local likeId
   local count, total = 0, nil
   local started = host.now()
@@ -76,6 +78,7 @@ local function loadLists(session)
           if likeId and likeId ~= id then return nil, 409 end
           likeId = id
         else
+          coverInfo[id] = covers.info(raw, item)
           if gid then gids[gid] = true end
           if tonumber(raw.is_def) == 1 then
             table.insert(pinned, item)
@@ -95,7 +98,7 @@ local function loadLists(session)
       return {
         userId = session.userId, session = session, items = pinned, byId = byId,
         albums = albums, albumIds = albumIds, gids = gids, subscriptions = subscriptions,
-        likeId = likeId
+        likeId = likeId, coverInfo = coverInfo
       }
     end
     -- 避免同一页被重复返回，或将中途截断的列表当作完整结果。
@@ -120,6 +123,7 @@ local function listPage(args, key)
   local limit = math.max(1, math.floor(tonumber(args.limit) or 50))
   local lists, code = current(session, offset == 0)
   if not lists then return failure(code) end
+  if key == "items" and offset == 0 then covers.apply(lists) end
   local items = {}
   local source = lists[key]
   for i = offset + 1, math.min(offset + limit, #source) do
@@ -254,6 +258,7 @@ function playlists.clear()
   snapshot, justCreated = nil, nil
   favoriteSession, favoriteUser, favoriteList, favoriteIds = nil, nil, nil, nil
   models.clearSongMetadata()
+  covers.clear()
 end
 
 local function favoriteMap(session, id)
@@ -335,7 +340,7 @@ local function added(rows, pending, ids)
   end
 end
 
-local function addSongs(session, id, hashes, favorite)
+local function addSongs(session, id, hashes, favorite, coverInfo)
   if type(hashes) ~= "table" or #hashes == 0 then return failure(400) end
   local pending, data, missing = {}, {}, {}
   for _, hash in ipairs(hashes) do
@@ -383,6 +388,7 @@ local function addSongs(session, id, hashes, favorite)
   end
   local ids = favorite and favoriteMap(session, id) or nil
   added(result.info, pending, ids)
+  local confirmed = not next(pending) and #data == 1 and data[1].hash
   -- 重复歌曲有时不出现在新增明细中。只在能确认所有目标歌曲都存在时返回成功。
   if next(pending) then
     -- 新歌单的曲目可能比写入响应晚一步可见。只补一次读取，不重放加歌。
@@ -399,6 +405,7 @@ local function addSongs(session, id, hashes, favorite)
       return failure(409)
     end
   end
+  if coverInfo then covers.added(session, id, coverInfo, confirmed) end
   return true
 end
 
@@ -419,7 +426,9 @@ function playlists.add(args)
     transport.debugLog("add_song blocked: unknown list")
     return failure(404)
   end
-  return addSongs(session, id, args.songs)
+  local info = lists.coverInfo[id]
+  if not item then info = { count = 0 } end
+  return addSongs(session, id, args.songs, false, info)
 end
 
 function playlists.setFavorite(args)
