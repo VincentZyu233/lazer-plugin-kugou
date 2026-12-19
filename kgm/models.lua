@@ -203,10 +203,10 @@ function models.album(raw)
   local authors = raw.authors or raw.Singers or raw.singers
   if authors and type(authors) == "table" and #authors > 0 then
     for _, a in ipairs(authors) do
-      local name = a.author_name or a.name or a.AuthorName
+      local name = a.author_name or a.name or a.AuthorName or a.singername
       if name and name ~= "" then
         table.insert(artists, {
-          id = tostring(a.author_id or a.AuthorId or a.id or name),
+          id = tostring(a.author_id or a.AuthorId or a.id or a.singerid or name),
           name = tostring(name)
         })
       end
@@ -240,13 +240,60 @@ function models.album(raw)
     artists = artists,
     coverUrl = (cover and cover ~= "") and cover or nil,
     year = year,
-    songCount = tonumber(raw.song_count or raw.songcount or raw.AudioCount or 0),
+    songCount = tonumber(raw.song_count or raw.songcount or raw.AudioCount or raw.count or 0),
     description = tostring(raw.intro or raw.short_intro or "")
   }
 end
 
--- 歌单实体转换 (通用支持公共特辑歌单与用户个人歌单)
-function models.playlist(raw, currentSession)
+-- 用户歌单的 listid、公共歌单的 gid 和专辑 ID 属于不同命名空间。
+function models.positiveId(value)
+  local n = tonumber(value)
+  if n and n > 0 and math.floor(n) == n and tostring(n) == tostring(value) then
+    return tostring(value)
+  end
+end
+
+function models.collectionGid(value)
+  if type(value) == "string" and value ~= "0" and value:gsub("[ \t\r\n]", "") ~= "" then return value end
+end
+
+-- 兼容早期响应没有 source 的情况。缺 gid 的普通自建歌单不能仅凭这一点变成专辑。
+function models.savedAlbumId(raw)
+  if tonumber(raw.is_def or 0) ~= 0 then return nil end
+  local source = tonumber(raw.source)
+  local musicId = models.positiveId(raw.musiclib_id)
+  if source == 2 or (not models.collectionGid(raw.list_create_gid)
+      and (musicId or (source == nil and tonumber(raw.type) == 1))) then
+    return musicId or models.positiveId(raw.list_create_listid)
+  end
+end
+
+-- 仅用于 /get_all_list。与 C# 的 type=0 + 来源 gid 规则一致，排除明确的归属冲突。
+-- is_mine 也会出现在公共接口，不能单独推翻已核实的本人归属。
+local function canEdit(raw, session, fresh)
+  if not session or tonumber(raw.source) == 2 or models.savedAlbumId(raw)
+    or (raw.type ~= nil and tonumber(raw.type) ~= 0) then return false end
+  local creator = tostring(raw.list_create_userid or "")
+  local mine = creator == tostring(session.userId)
+  if not mine and creator ~= "" and creator ~= "0" then return false end
+  local gid = models.collectionGid(raw.list_create_gid)
+  local global = models.collectionGid(raw.global_collection_id)
+  if fresh and tonumber(raw.is_def or 0) == 0 and not raw.isFavorites then
+    if fresh.gid and ((gid and gid ~= fresh.gid) or (global and global ~= fresh.gid)) then
+      return false
+    end
+    return true
+  end
+  -- C# 的 int 类型在缺字段时为 0。此时额外要求本人或来源一致的证据。
+  local confirmed = mine or (gid ~= nil and gid == global) or tonumber(raw.is_mine) == 1 or raw.is_mine == true
+  if not confirmed and (raw.type == nil or raw.is_mine == false or tonumber(raw.is_mine) == 0) then
+    return false
+  end
+  return gid ~= nil or (mine and global ~= nil and tonumber(raw.source) == 1)
+end
+
+-- 只向本人云端列表传入 currentSession。搜索和推荐返回的 type=0 指原作者自建。
+function models.playlist(raw, currentSession, fresh)
   if not raw or type(raw) ~= "table" then return nil end
 
   local cover = raw.imgurl or raw.pic or raw.cover or raw.special_cover or raw.img or ""
@@ -256,24 +303,26 @@ function models.playlist(raw, currentSession)
     cover = cover:gsub("/150/", "/400/")
   end
 
-  local owner = raw.list_create_username or raw.nickname or raw.username or raw.user_name
-  -- 昵称可以重复。仅对本人云端列表中明确归属当前账号的歌单开放编辑。
-  local creator = tostring(raw.list_create_userid or "0")
-  local writable = currentSession ~= nil and tonumber(raw.type) == 0
-    and (creator == "0" or creator == "" or creator == currentSession.userId)
-    and raw.is_mine ~= false and tonumber(raw.is_mine) ~= 0
-    and type(raw.list_create_gid) == "string" and raw.list_create_gid ~= ""
+  local id = currentSession and raw.listid or models.collectionGid(raw.gid)
+    or models.collectionGid(raw.global_collection_id) or raw.specialid or raw.id or raw.listid
+  local owner = models.positiveId(raw.list_create_userid)
+  if not currentSession then owner = owner or models.positiveId(raw.suid) end
+  local writable = canEdit(raw, currentSession, fresh)
+  if writable then owner = tostring(currentSession.userId) end
+  local liked = tonumber(raw.is_def) == 2 or (raw.is_def == nil and
+    (raw.isFavorites == true or (tostring(id) == "2" and raw.name == "我喜欢")))
 
   return {
-    id = tostring(raw.listid or raw.specialid or raw.id or ""),
+    id = tostring(id or ""),
     name = tostring(raw.specialname or raw.name or raw.title or "歌单"),
     description = tostring(raw.intro or raw.description or ""),
     coverUrl = (cover and cover ~= "") and cover or nil,
     songCount = tonumber(raw.count or raw.m_count or raw.song_count or raw.songcount or raw.total or 0),
-    owner = owner and tostring(owner) or nil,
+    owner = owner,
     writable = writable,
     isPublic = tonumber(raw.is_pri) ~= 1,
-    isFavorites = raw.isFavorites == true or tonumber(raw.is_def or 0) == 2
+    isFavorites = currentSession ~= nil and liked and tonumber(raw.type) ~= 1
+      and tonumber(raw.source) ~= 2 and (not owner or owner == tostring(currentSession.userId))
   }
 end
 

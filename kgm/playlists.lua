@@ -4,7 +4,7 @@ local auth = require("kgm.session")
 
 local playlists = {}
 local pageSize = 100
-local snapshot
+local snapshot, justCreated
 
 local function failure(code)
   return { error = { code = tonumber(code) or 502 } }
@@ -15,9 +15,16 @@ local function signedIn()
   if s.userId and s.userId ~= "0" and s.token and s.token ~= "" then return s end
 end
 
-local function validId(id)
-  local n = tonumber(id)
-  return n and n > 0 and math.floor(n) == n and tostring(n) == tostring(id)
+local validId = models.positiveId
+
+-- 只有本次会话刚刚创建、创建前不存在的数字 ID 才能暂时补足同步中的字段。
+local function recentCreation(session, id)
+  if justCreated and justCreated.session == session and justCreated.uid == session.userId
+    and justCreated.id == id then
+    local age = host.now() - justCreated.at
+    if age >= 0 and age < 30000 then return justCreated end
+    justCreated = nil
+  end
 end
 
 local function appendAll(target, source)
@@ -29,6 +36,8 @@ end
 -- 宿主按返回数组长度判断是否翻页。先收齐原始页，再过滤红心、排序和切片。
 local function loadLists(session)
   local pinned, created, subscribed, byId = {}, {}, {}, {}
+  local albums, albumIds, gids, subscriptions = {}, {}, {}, {}
+  local likeId
   local count, total = 0, nil
   local started = host.now()
   for page = 1, 200 do
@@ -50,15 +59,30 @@ local function loadLists(session)
       end
       local id = tostring(raw.listid)
       if not byId[id] then
-        local item = models.playlist(raw, session)
+        local item = models.playlist(raw, session, recentCreation(session, id))
         byId[id] = item
         count = count + 1
-        if not item.isFavorites then
+        local albumId = models.savedAlbumId(raw)
+        local gid = models.collectionGid(raw.list_create_gid)
+        if albumId then
+          item.writable = false
+          if not albumIds[albumId] then
+            local album = models.album(raw)
+            album.id = albumId
+            albumIds[albumId] = true
+            table.insert(albums, album)
+          end
+        elseif item.isFavorites then
+          if likeId and likeId ~= id then return nil, 409 end
+          likeId = id
+        else
+          if gid then gids[gid] = true end
           if tonumber(raw.is_def) == 1 then
             table.insert(pinned, item)
           elseif item.writable then
             table.insert(created, item)
           else
+            if tonumber(raw.type) == 1 and gid then subscriptions[id] = gid end
             table.insert(subscribed, item)
           end
         end
@@ -68,7 +92,11 @@ local function loadLists(session)
     if (total and count == total) or (not total and #rows < pageSize) then
       appendAll(pinned, models.reverseList(created))
       appendAll(pinned, subscribed)
-      return { userId = session.userId, session = session, items = pinned, byId = byId }
+      return {
+        userId = session.userId, session = session, items = pinned, byId = byId,
+        albums = albums, albumIds = albumIds, gids = gids, subscriptions = subscriptions,
+        likeId = likeId
+      }
     end
     -- 避免同一页被重复返回，或将中途截断的列表当作完整结果。
     if count == before or (total and count > total) then return nil, 502 end
@@ -85,7 +113,7 @@ local function current(session, reload)
   return snapshot
 end
 
-function playlists.list(args)
+local function listPage(args, key)
   local session = signedIn()
   if not session then return failure(401) end
   local offset = math.max(0, math.floor(tonumber(args.offset) or 0))
@@ -93,10 +121,26 @@ function playlists.list(args)
   local lists, code = current(session, offset == 0)
   if not lists then return failure(code) end
   local items = {}
-  for i = offset + 1, math.min(offset + limit, #lists.items) do
-    table.insert(items, lists.items[i])
+  local source = lists[key]
+  for i = offset + 1, math.min(offset + limit, #source) do
+    table.insert(items, source[i])
   end
   return items
+end
+
+function playlists.list(args)
+  return listPage(args, "items")
+end
+
+function playlists.savedAlbums(args)
+  return listPage(args, "albums")
+end
+
+function playlists.subscriptionGid(id)
+  local session = signedIn()
+  if not session or not validId(id) then return nil end
+  local lists = current(session, false)
+  return lists and lists.subscriptions[id]
 end
 
 function playlists.find(id)
@@ -108,6 +152,7 @@ end
 
 -- 变更操作只提交一次。服务器返回不确定时，仅允许回查。
 local function write(session, path, body)
+  if transport.getSession() ~= session then return nil, 409 end
   body.userid, body.token = session.userId, session.token
   local res, http = transport.request({
     method = "POST", path = path,
@@ -115,14 +160,17 @@ local function write(session, path, body)
     body = body
   })
   snapshot = nil
+  if transport.getSession() ~= session then return nil, 409 end
   if not auth.success(res) then
-    return nil, http or (res and (res.error_code or res.errcode))
+    local code = auth.errorCode(res, http)
+    transport.debugLog(path .. " rejected code=" .. tostring(code))
+    return nil, code
+  end
+  if type(res.data) == "table" and res.data.userid and tostring(res.data.userid) ~= session.userId then
+    return nil, 409
   end
   return type(res.data) == "table" and res.data or {}
 end
-
--- 新建后短时间内云端列表可能还没有同步。只信任本次会话明确返回的数字 ID。
-local justCreated
 
 function playlists.create(args)
   local session = signedIn()
@@ -141,16 +189,20 @@ function playlists.create(args)
   -- KgWebApi.Net.http 的创建响应把新歌单放在 data.info（对象，非加歌的数组）。
   local info = type(data.info) == "table" and data.info or data
   if (info.listid and data.listid and tostring(info.listid) ~= tostring(data.listid))
-    or (data.userid and tostring(data.userid) ~= session.userId)
     or (info.userid and tostring(info.userid) ~= session.userId)
-    or (info.list_create_userid and tostring(info.list_create_userid) ~= session.userId)
+    or (info.list_create_userid and tostring(info.list_create_userid) ~= "0"
+      and tostring(info.list_create_userid) ~= session.userId)
+    or tonumber(info.source) == 2 or tonumber(info.is_def or 0) ~= 0
     or (info.type and tonumber(info.type) ~= 0)
     or (info.status and tonumber(info.status) ~= 1)
     or (info.is_pri and tonumber(info.is_pri) ~= private) then return failure(409) end
   local id = tostring(info.listid or data.listid or "")
-  if validId(id) and id ~= "2" and not before.byId[id] then
-    justCreated = { session = session, uid = session.userId, id = id, at = host.now() }
-    return { id = id, name = name, writable = true, isPublic = private == 0, songCount = 0 }
+  if validId(id) and (id ~= "2" or before.likeId) and not before.byId[id] then
+    justCreated = {
+      session = session, uid = session.userId, id = id, at = host.now(),
+      gid = models.collectionGid(info.list_create_gid) or models.collectionGid(info.global_collection_id)
+    }
+    return { id = id, name = name, owner = session.userId, writable = true, isPublic = private == 0, songCount = 0 }
   end
   -- 不把全局 gid 当成用户 listid，也不按名称选中原有的同名歌单。
   for attempt = 1, 3 do
@@ -170,17 +222,26 @@ function playlists.create(args)
 end
 
 -- fileid 只在一个账号的一份歌单内有效，禁止普通歌单覆盖红心映射。
-local favoriteSession, favoriteUser, favoriteIds
+local favoriteSession, favoriteUser, favoriteList, favoriteIds
 function playlists.clear()
   snapshot, justCreated = nil, nil
-  favoriteSession, favoriteUser, favoriteIds = nil, nil, nil
+  favoriteSession, favoriteUser, favoriteList, favoriteIds = nil, nil, nil, nil
 end
 
-local function favoriteMap(session)
-  if session ~= favoriteSession or session.userId ~= favoriteUser then
-    favoriteSession, favoriteUser, favoriteIds = session, session.userId, {}
+local function favoriteMap(session, id)
+  if session ~= favoriteSession or session.userId ~= favoriteUser or id ~= favoriteList then
+    favoriteSession, favoriteUser, favoriteList, favoriteIds = session, session.userId, id, {}
   end
   return favoriteIds
+end
+
+-- is_def=1 是默认收藏，不能借它代替红心。仅在没有冲突记录时沿用历史 ID 2。
+local function favoriteListId(session)
+  local lists, code = current(session, false)
+  if not lists then return nil, code end
+  if lists.likeId then return lists.likeId end
+  if lists.byId["2"] then return nil end
+  return "2"
 end
 
 local function readSongs(id, page, limit)
@@ -214,9 +275,13 @@ function playlists.favorites(args)
   if not session then return failure(401) end
   local limit = math.max(1, tonumber(args.limit) or 100)
   local page = math.floor((tonumber(args.offset) or 0) / limit) + 1
-  local rows, code = readSongs("2", page, limit)
+  local id, err = favoriteListId(session)
+  -- 2 已由默认收藏等其他歌单占用时，不能误读为红心，也不能使整个音乐库刷新失败。
+  if not id and not err then return {} end
+  if not id then return failure(err) end
+  local rows, code = readSongs(id, page, limit)
   if not rows then return failure(code) end
-  local ids = favoriteMap(session)
+  local ids = favoriteMap(session, id)
   local songs = {}
   for _, item in ipairs(rows) do
     local song = models.song(item)
@@ -242,7 +307,7 @@ local function added(rows, pending, ids)
   end
 end
 
-local function addSongs(session, id, hashes)
+local function addSongs(session, id, hashes, favorite)
   if type(hashes) ~= "table" or #hashes == 0 then return failure(400) end
   local pending, data, missing = {}, {}, {}
   for _, hash in ipairs(hashes) do
@@ -284,15 +349,27 @@ local function addSongs(session, id, hashes)
     listid = id, list_ver = 0, type = 0, slow_upload = 1, scene = "false;null", data = data
   })
   if not result then return failure(code) end
-  if result.listid and tostring(result.listid) ~= id then return failure(409) end
-  local ids = id == "2" and favoriteMap(session) or nil
+  if result.listid and tostring(result.listid) ~= id then
+    transport.debugLog("add_song mismatched list")
+    return failure(409)
+  end
+  local ids = favorite and favoriteMap(session, id) or nil
   added(result.info, pending, ids)
   -- 重复歌曲有时不出现在新增明细中。只在能确认所有目标歌曲都存在时返回成功。
   if next(pending) then
-    local rows, err = readSongs(id, 1, 500)
-    if not rows then return failure(err) end
-    added(rows, pending, ids)
-    if next(pending) then return failure(409) end
+    -- 新歌单的曲目可能比写入响应晚一步可见。只补一次读取，不重放加歌。
+    local checks = recentCreation(session, id) and 2 or 1
+    for attempt = 1, checks do
+      if attempt > 1 and host.sleep then host.sleep(350) end
+      local rows, err = readSongs(id, 1, 500)
+      if not rows then return failure(err) end
+      added(rows, pending, ids)
+      if not next(pending) then break end
+    end
+    if next(pending) then
+      transport.debugLog("add_song unconfirmed after read-back")
+      return failure(409)
+    end
   end
   return true
 end
@@ -301,15 +378,17 @@ function playlists.add(args)
   local session = signedIn()
   if not session then return failure(401) end
   local id = tostring(args.playlist or "")
-  if not validId(id) or id == "2" then return failure(400) end
+  if not validId(id) then return failure(400) end
   local lists, code = current(session, true)
   if not lists then return failure(code) end
   local item = lists.byId[id]
-  local fresh = justCreated and justCreated.session == session and justCreated.uid == session.userId
-    and justCreated.id == id and host.now() - justCreated.at < 30000
   if item then
-    if not item.writable or item.isFavorites then return failure(403) end
-  elseif not fresh then
+    if not item.writable or item.isFavorites then
+      transport.debugLog("add_song blocked: read-only list")
+      return failure(403)
+    end
+  elseif not recentCreation(session, id) then
+    transport.debugLog("add_song blocked: unknown list")
     return failure(404)
   end
   return addSongs(session, id, args.songs)
@@ -319,8 +398,10 @@ function playlists.setFavorite(args)
   local session = signedIn()
   if not session then return failure(401) end
   local hash = string.lower(tostring(args.id or ""))
-  if args.favorite == true then return addSongs(session, "2", { hash }) end
-  local ids = favoriteMap(session)
+  local id, err = favoriteListId(session)
+  if not id then return failure(err or 409) end
+  if args.favorite == true then return addSongs(session, id, { hash }, true) end
+  local ids = favoriteMap(session, id)
   if not ids[hash] then
     local songs = playlists.favorites({ limit = 500 })
     if songs.error then return songs end
@@ -329,7 +410,7 @@ function playlists.setFavorite(args)
   local res = transport.request({
     method = "POST", path = "/v4/delete_songs", router = "cloudlist.service.kugou.com",
     body = {
-      listid = "2", userid = session.userId, token = session.token, type = 0,
+      listid = id, userid = session.userId, token = session.token, type = 0,
       list_ver = 0, data = { { fileid = ids[hash] } }
     }
   })

@@ -164,6 +164,49 @@ void main() {
   MusicId list(String id) => f.gateway.id(MusicEntityKind.playlist, id);
   final rejected = throwsA(isA<MusicGatewayException>());
 
+  test('a subscribed liked list cannot take over the account heart', () async {
+    f.rows.addAll([
+      {...playlist(2)..remove('is_def'), 'name': '我喜欢'},
+      {...playlist(3, type: 1, special: 2), 'list_create_userid': 8},
+    ]);
+    final other = (await f.gateway.playlists()).items.single;
+    expect(other.id.value, '3');
+    expect(other.isFavorites, isFalse);
+    expect(other.writable, isFalse);
+    final reads = <int>[];
+    f.respond = (uri, body) {
+      if (uri.path.endsWith('/get_list_all_file')) reads.add(body['listid']);
+      return null;
+    };
+    await f.gateway.favorites();
+    expect(reads, [2]);
+  });
+
+  test('new playlist read-back can lag the one successful write', () async {
+    var reads = 0;
+    f.respond = (u, b) {
+      if (u.path.endsWith('/add_list'))
+        return ok({
+          'info': {'listid': 19, 'type': 0},
+        });
+      if (u.path.endsWith('/add_song')) return ok({'listid': 19, 'info': []});
+      if (u.path.endsWith('/get_list_all_file') && ++reads == 2) {
+        return ok({
+          'listid': 19,
+          'info': [
+            {'fileid': 5, 'hash': hash},
+          ],
+        });
+      }
+      return null;
+    };
+    final pl = await f.gateway.createPlaylist('New');
+    await f.gateway.addToPlaylist(pl.id, [song()]);
+    expect(reads, 2);
+    expect(f.requests.where((s) => s.endsWith('/add_list')), hasLength(1));
+    expect(f.requests.where((s) => s.endsWith('/add_song')), hasLength(1));
+  });
+
   for (final response in [
     {'status': 0, 'error_code': 0, 'errcode': 401},
     {'status': 0, 'error_msg': '', 'errmsg': 'Token 已失效'},
@@ -204,6 +247,194 @@ void main() {
       );
       expect(f.requests, ['/v7/get_all_list']);
       expect(f.session['token'], 'fixture-token');
+    },
+  );
+
+  test('picker and write use the same ownership rules after refresh', () async {
+    f.rows.addAll([
+      {...playlist(1, special: 1), 'name': '默认收藏'},
+      {...playlist(2, special: 2), 'name': '我喜欢'},
+      {...playlist(3), 'name': 'test', 'is_mine': 0, 'list_create_userid': 7},
+      {...playlist(9, type: 1), 'name': 'Read only', 'list_create_userid': 7},
+    ]);
+    final writes = <String>[];
+    f.respond = (uri, body) {
+      if (uri.path.endsWith('/add_list')) {
+        f.rows.add({
+          ...playlist(4),
+          'name': 'gao kan',
+          'is_mine': false,
+          'global_collection_id': 'gid-4',
+          'source': 1,
+        });
+        return ok({
+          'userid': 7,
+          'info': {'type': 0, 'listid': 4, 'list_create_gid': 'gid-4'},
+        });
+      }
+      if (uri.path.endsWith('/add_song')) {
+        writes.add(body['listid']);
+        return ok({
+          'listid': body['listid'],
+          'info': [
+            {'hash': hash, 'fileid': 12},
+          ],
+        });
+      }
+      return null;
+    };
+    await f.gateway.checkSession();
+    final catalog = Catalog(
+      gateway: f.gateway,
+      cache: DiskCache(directory: () async => f.dir),
+    );
+    final created = await f.gateway.createPlaylist('gao kan');
+    final c = await catalog.platformCollections(f.gateway);
+    expect(c.created.map((v) => v.name), ['默认收藏', 'gao kan', 'test']);
+    expect(c.subscribed.map((v) => v.name), ['Read only']);
+    expect(c.liked, isNotNull);
+    await f.gateway.addToPlaylist(created.id, [song()]);
+    await f.gateway.addToPlaylist(list('3'), [song()]);
+    await f.runtime.shutdown();
+    await f.openRuntime();
+    expect(
+      (await f.gateway.playlists()).items
+          .where((e) => e.writable)
+          .map((e) => e.id.value),
+      ['1', '4', '3'],
+    );
+    await expectLater(f.gateway.addToPlaylist(list('9'), [song()]), rejected);
+    expect(writes, ['4', '3']);
+  });
+
+  test(
+    'fresh ID bridges incomplete rows but never overrides an explicit conflict',
+    () async {
+      final partial = {
+        'listid': 12,
+        'name': 'new',
+        'list_create_gid': '',
+        'is_mine': 0,
+      };
+      f.respond = (uri, body) {
+        if (uri.path.endsWith('/add_list')) {
+          f.rows.add(partial);
+          return ok({
+            'info': {'listid': 12, 'list_create_gid': 'new-gid'},
+          });
+        }
+        if (uri.path.endsWith('/add_song')) {
+          return ok({
+            'listid': 12,
+            'info': [
+              {'hash': hash, 'fileid': 15},
+            ],
+          });
+        }
+        return null;
+      };
+      final created = await f.gateway.createPlaylist('new');
+      expect((await f.gateway.playlists()).items.single.writable, isTrue);
+      await f.gateway.addToPlaylist(created.id, [song()]);
+      for (final conflict in [
+        {'list_create_userid': 8},
+        {'type': 1},
+        {'source': 2},
+        {'is_def': 2},
+        {'global_collection_id': 'other-gid'},
+      ]) {
+        f.rows[0] = {...partial, ...conflict};
+        await expectLater(
+          f.gateway.addToPlaylist(created.id, [song()]),
+          rejected,
+        );
+      }
+      expect(f.requests.where((s) => s.endsWith('/add_song')), hasLength(1));
+    },
+  );
+
+  test(
+    'missing type and global-only rows need supporting ownership metadata',
+    () async {
+      f.rows.addAll([
+        {...playlist(3)..remove('type'), 'list_create_userid': '7'},
+        {
+          ...playlist(4),
+          'list_create_gid': '',
+          'global_collection_id': 'gid-4',
+          'source': 1,
+          'list_create_userid': 7,
+        },
+        {...playlist(5), 'is_mine': false, 'suid': 7},
+        {...playlist(6), 'type': 'invalid', 'list_create_userid': 7},
+        {
+          ...playlist(7),
+          'type': '0',
+          'list_create_userid': 7,
+          'is_mine': false,
+        },
+      ]);
+      final lists = (await f.gateway.playlists()).items;
+      expect(lists.where((p) => p.writable).map((p) => p.id.value), [
+        '7',
+        '4',
+        '3',
+      ]);
+      expect(lists.where((p) => !p.writable).map((p) => p.id.value), [
+        '5',
+        '6',
+      ]);
+    },
+  );
+
+  test(
+    'is_def chooses the actual liked ID and keeps default collection separate',
+    () async {
+      f.rows.addAll([playlist(2, special: 1), playlist(15, special: 2)]);
+      final reads = <int>[], writes = <String>[];
+      f.respond = (uri, body) {
+        if (uri.path.endsWith('/get_list_all_file')) {
+          reads.add(body['listid']);
+          return ok({
+            'info': [
+              {'hash': hash, 'fileid': 33, 'name': 'Track'},
+            ],
+          });
+        }
+        if (uri.path.endsWith('/add_song')) {
+          writes.add(body['listid']);
+          return ok({
+            'listid': body['listid'],
+            'info': [
+              {'hash': hash, 'fileid': 44},
+            ],
+          });
+        }
+        if (uri.path.endsWith('/delete_songs')) {
+          writes.add(body['listid']);
+          return ok({});
+        }
+        return null;
+      };
+      final defaults = (await f.gateway.playlists()).items.single;
+      expect(defaults.id.value, '2');
+      expect(defaults.isFavorites, isFalse);
+      expect(defaults.writable, isTrue);
+      await f.gateway.favorites();
+      await f.gateway.addToPlaylist(defaults.id, [song()]);
+      await f.gateway.setFavorite(song(), true);
+      await f.gateway.setFavorite(song(), false);
+      await expectLater(
+        f.gateway.addToPlaylist(list('15'), [song()]),
+        rejected,
+      );
+      expect(reads, [15]);
+      expect(writes, ['2', '15', '15']);
+      f.rows.removeLast();
+      await f.gateway.playlists();
+      expect((await f.gateway.favorites()).items, isEmpty);
+      await expectLater(f.gateway.setFavorite(song(), true), rejected);
+      expect(writes, hasLength(3));
     },
   );
 
