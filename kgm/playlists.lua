@@ -104,4 +104,233 @@ function playlists.find(id)
   return lists and lists.byId[id]
 end
 
+local function failure(code)
+  return { error = { code = tonumber(code) or 502 } }
+end
+
+local function signedIn()
+  local s = transport.getSession()
+  if s.userId and s.userId ~= "0" and s.token and s.token ~= "" then return s end
+end
+
+local function validId(id)
+  local n = tonumber(id)
+  return n and n > 0 and math.floor(n) == n and tostring(n) == tostring(id)
+end
+
+-- 变更操作只提交一次。服务器返回不确定时，仅允许回查。
+local function write(session, path, body)
+  body.userid, body.token = session.userId, session.token
+  local res = transport.request({
+    method = "POST", path = path,
+    params = { last_time = tostring(math.floor(host.now() / 1000)), last_area = "gztx" },
+    body = body
+  })
+  snapshot = nil
+  if not res or tonumber(res.status) ~= 1 then
+    return nil, res and (res.error_code or res.errcode)
+  end
+  return type(res.data) == "table" and res.data or {}
+end
+
+-- 新建后短时间内云端列表可能还没有同步。只信任本次会话明确返回的数字 ID。
+local justCreated
+
+function playlists.create(args)
+  local session = signedIn()
+  if not session then return failure(401) end
+  local name = args.name
+  if type(name) ~= "string" or name:gsub("[ \t\r\n]", "") == "" then return failure(400) end
+  local before, code = current(session, true)
+  if not before then return failure(code) end
+  local private = args.isPublic == true and 0 or 1
+  local data, err = write(session, "/cloudlist.service/v5/add_list", {
+    total_ver = 0, name = name, type = 0, source = 1, is_pri = private,
+    list_create_userid = session.userId, list_create_listid = "1",
+    list_create_gid = "", from_shupinmv = 0
+  })
+  if not data then return failure(err) end
+  -- KgWebApi.Net.http 的创建响应把新歌单放在 data.info（对象，非加歌的数组）。
+  local info = type(data.info) == "table" and data.info or data
+  if (info.listid and data.listid and tostring(info.listid) ~= tostring(data.listid))
+    or (data.userid and tostring(data.userid) ~= session.userId)
+    or (info.userid and tostring(info.userid) ~= session.userId)
+    or (info.list_create_userid and tostring(info.list_create_userid) ~= session.userId)
+    or (info.type and tonumber(info.type) ~= 0)
+    or (info.status and tonumber(info.status) ~= 1)
+    or (info.is_pri and tonumber(info.is_pri) ~= private) then return failure(409) end
+  local id = tostring(info.listid or data.listid or "")
+  if validId(id) and id ~= "2" and not before.byId[id] then
+    justCreated = { session = session, uid = session.userId, id = id, at = host.now() }
+    return { id = id, name = name, writable = true, isPublic = private == 0, songCount = 0 }
+  end
+  -- 不把全局 gid 当成用户 listid，也不按名称选中原有的同名歌单。
+  for attempt = 1, 3 do
+    if attempt > 1 and host.sleep then host.sleep(250 * (attempt - 1)) end
+    local after, loadErr = current(session, true)
+    if not after then return failure(loadErr) end
+    local found
+    for _, item in ipairs(after.items) do
+      if not before.byId[item.id] and item.writable and item.name == name then
+        if found then return failure(409) end
+        found = item
+      end
+    end
+    if found then return found end
+  end
+  return failure(409)
+end
+
+-- fileid 只在一个账号的一份歌单内有效，禁止普通歌单覆盖红心映射。
+local favoriteSession, favoriteUser, favoriteIds
+local function favoriteMap(session)
+  if session ~= favoriteSession or session.userId ~= favoriteUser then
+    favoriteSession, favoriteUser, favoriteIds = session, session.userId, {}
+  end
+  return favoriteIds
+end
+
+local function readSongs(session, id, page, limit)
+  local res = transport.request({
+    method = "POST", path = "/v4/get_list_all_file", router = "cloudlist.service.kugou.com",
+    body = {
+      listid = tonumber(id), userid = session.userId, token = session.token, type = 0,
+      page = page, pagesize = limit, area_code = 1, allplatform = 1,
+      show_cover = 1, show_relate_goods = 0
+    }
+  })
+  if not res or tonumber(res.status) ~= 1 or type(res.data) ~= "table"
+    or type(res.data.info) ~= "table" then return nil, 502 end
+  return res.data.info
+end
+
+function playlists.favorites(args)
+  local session = signedIn()
+  if not session then return failure(401) end
+  local limit = math.max(1, tonumber(args.limit) or 100)
+  local page = math.floor((tonumber(args.offset) or 0) / limit) + 1
+  local rows, code = readSongs(session, "2", page, limit)
+  if not rows then return failure(code) end
+  local ids = favoriteMap(session)
+  local songs = {}
+  for _, item in ipairs(rows) do
+    local song = models.song(item)
+    if song then
+      song.starred = true
+      if item.fileid then ids[string.lower(song.id)] = item.fileid end
+      table.insert(songs, song)
+    end
+  end
+  return models.reverseList(songs)
+end
+
+local function added(rows, pending, ids)
+  if type(rows) ~= "table" then return end
+  for _, entry in ipairs(rows) do
+    if type(entry) == "table" then
+      local key = string.lower(tostring(entry.hash or ""))
+      if pending[key] and validId(entry.fileid) then
+        pending[key] = nil
+        if ids then ids[key] = entry.fileid end
+      end
+    end
+  end
+end
+
+local function addSongs(session, id, hashes)
+  if type(hashes) ~= "table" or #hashes == 0 then return failure(400) end
+  local pending, data, missing = {}, {}, {}
+  for _, hash in ipairs(hashes) do
+    if type(hash) ~= "string" or string.len(hash) ~= 32 or string.find(hash, "[^a-fA-F0-9]") then
+      return failure(400)
+    end
+    local key = string.lower(hash)
+    if not pending[key] then
+      pending[key] = true
+      local meta = models.songMetadata(key) or {}
+      if not meta.name then
+        table.insert(missing, { type = "audio", id = 0, hash = key, album_id = "0" })
+      end
+      table.insert(data, {
+        number = 1, hash = string.upper(key), name = meta.name or "歌曲",
+        size = 0, sort = 0, timelen = 0, bitrate = 0, album_id = meta.albumId or 0,
+        mixsongid = meta.audioId or tonumber(models.getAudioId(key)) or 0
+      })
+    end
+  end
+  if #missing > 0 then
+    -- 重启后宿主可能只恢复了 hash。按 hash 对齐返回值，不依赖服务端顺序。
+    local resources = transport.songResources(missing)
+    for _, raw in ipairs(resources) do
+      if type(raw) == "table" and pending[string.lower(tostring(raw.hash or ""))] then
+        models.song(raw)
+      end
+    end
+    for _, item in ipairs(data) do
+      local meta = models.songMetadata(item.hash)
+      if meta then
+        item.name = meta.name or item.name
+        item.album_id = meta.albumId or item.album_id
+        item.mixsongid = meta.audioId or item.mixsongid
+      end
+    end
+  end
+  local result, code = write(session, "/cloudlist.service/v6/add_song", {
+    listid = id, list_ver = 0, type = 0, slow_upload = 1, scene = "false;null", data = data
+  })
+  if not result then return failure(code) end
+  if result.listid and tostring(result.listid) ~= id then return failure(409) end
+  local ids = id == "2" and favoriteMap(session) or nil
+  added(result.info, pending, ids)
+  -- 重复歌曲有时不出现在新增明细中。只在能确认所有目标歌曲都存在时返回成功。
+  if next(pending) then
+    local rows, err = readSongs(session, id, 1, 500)
+    if not rows then return failure(err) end
+    added(rows, pending, ids)
+    if next(pending) then return failure(409) end
+  end
+  return true
+end
+
+function playlists.add(args)
+  local session = signedIn()
+  if not session then return failure(401) end
+  local id = tostring(args.playlist or "")
+  if not validId(id) or id == "2" then return failure(400) end
+  local lists, code = current(session, true)
+  if not lists then return failure(code) end
+  local item = lists.byId[id]
+  local fresh = justCreated and justCreated.session == session and justCreated.uid == session.userId
+    and justCreated.id == id and host.now() - justCreated.at < 30000
+  if item then
+    if not item.writable or item.isFavorites then return failure(403) end
+  elseif not fresh then
+    return failure(404)
+  end
+  return addSongs(session, id, args.songs)
+end
+
+function playlists.setFavorite(args)
+  local session = signedIn()
+  if not session then return failure(401) end
+  local hash = string.lower(tostring(args.id or ""))
+  if args.favorite == true then return addSongs(session, "2", { hash }) end
+  local ids = favoriteMap(session)
+  if not ids[hash] then
+    local songs = playlists.favorites({ limit = 500 })
+    if songs.error then return songs end
+  end
+  if not validId(ids[hash]) then return failure(404) end
+  local res = transport.request({
+    method = "POST", path = "/v4/delete_songs", router = "cloudlist.service.kugou.com",
+    body = {
+      listid = "2", userid = session.userId, token = session.token, type = 0,
+      list_ver = 0, data = { { fileid = ids[hash] } }
+    }
+  })
+  if not res or tonumber(res.status) ~= 1 then return failure(502) end
+  ids[hash] = nil
+  return true
+end
+
 return playlists

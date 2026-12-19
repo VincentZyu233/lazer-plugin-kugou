@@ -454,24 +454,11 @@ function catalog.comments(args)
       mixsongid = cached
     else
       -- 动态通过歌曲 hash 查真实 album_audio_id
-      local privRes = transport.request({
-        method = "POST",
-        path = "/v2/get_res_privilege/lite",
-        official = true,
-        router = "media.store.kugou.com",
-        body = {
-          appid = 1005,
-          area_code = 1,
-          behavior = "play",
-          clientver = 20489,
-          need_hash_offset = 1,
-          relate = 1,
-          resource = { { type = "audio", id = 0, hash = songId, album_id = "0" } },
-          vip = 1
-        }
+      local resources = transport.songResources({
+        { type = "audio", id = 0, hash = songId, album_id = "0" }
       })
-      if privRes and privRes.data and privRes.data[1] and privRes.data[1].album_audio_id then
-        mixsongid = tostring(privRes.data[1].album_audio_id)
+      if resources[1] and resources[1].album_audio_id then
+        mixsongid = tostring(resources[1].album_audio_id)
         models.cacheAudioId(songId, mixsongid)
       end
     end
@@ -574,7 +561,7 @@ end
 function catalog.playlistSongs(args)
   local specialId = tostring(args and args.id or "")
   if specialId == "__lazer_favorites__" or specialId:find("favorites") then
-    return discover.favorites(args)
+    return playlists.favorites(args)
   end
 
   local limit = tonumber(args and args.limit or 100)
@@ -936,7 +923,7 @@ function catalog.radio(args)
   end
 
   -- 5. 如果心动模式或私人漫游酷狗个性化流为空，尝试使用收藏歌曲作为安全源
-  local favSongs = discover.favorites({ limit = 30, offset = 0 })
+  local favSongs = playlists.favorites({ limit = 30, offset = 0 })
   if favSongs and #favSongs > 0 then
     transport.debugLog("catalog.radio fallback to favorites count=" .. tostring(#favSongs))
     return favSongs
@@ -968,98 +955,6 @@ function catalog.radio(args)
 
   transport.debugLog("catalog.radio fallback to daily count=" .. tostring(#fallbackSongs))
   return fallbackSongs
-end
-
--- 设置/取消歌曲红心收藏 (同步酷狗云端“我喜欢”歌单)
-function catalog.setFavorite(args)
-  local session = transport.getSession()
-  if not session or not session.userId or session.userId == "0" or not session.token or session.token == "" then
-    transport.debugLog("catalog.setFavorite failed: no session")
-    return false
-  end
-
-  local hash = tostring(args and args.id or "")
-  if hash == "" then
-    transport.debugLog("catalog.setFavorite failed: empty hash")
-    return false
-  end
-  local isFav = args.favorite == true
-  transport.debugLog("catalog.setFavorite hash=" .. hash .. " fav=" .. tostring(isFav))
-
-  if isFav then
-    -- 添加到“我喜欢” (listid = 2)
-    local name = tostring(args.name or args.title or "歌曲")
-    local nowSec = tostring(math.floor(host.now() / 1000))
-    local res, err = transport.request({
-      method = "POST",
-      path = "/cloudlist.service/v6/add_song",
-      params = {
-        last_time = nowSec,
-        last_area = "gztx",
-        userid = tostring(session.userId),
-        token = session.token
-      },
-      body = {
-        userid = tostring(session.userId),
-        token = session.token,
-        listid = "2",
-        list_ver = 0,
-        type = 0,
-        slow_upload = 1,
-        scene = "false;null",
-        data = {
-          {
-            number = 1,
-            name = name,
-            hash = hash:upper(),
-            size = 0,
-            sort = 0,
-            timelen = 0,
-            bitrate = 0,
-            album_id = 0,
-            mixsongid = 0
-          }
-        }
-      }
-    })
-    transport.debugLog("catalog.setFavorite add res=" .. tostring(res and res.status) .. " err=" .. tostring(err))
-    if res and res.data and res.data.info and res.data.info[1] then
-      local fid = res.data.info[1].fileid
-      if fid then
-        discover.fileIdMap[hash:lower()] = fid
-      end
-    end
-    return true
-  else
-    -- 取消收藏：从“我喜欢”删除 (listid = 2)
-    local fid = discover.fileIdMap[hash:lower()]
-    if not fid then
-      -- 查一次列表刷新映射
-      discover.favorites({ limit = 500, offset = 0 })
-      fid = discover.fileIdMap[hash:lower()]
-    end
-    transport.debugLog("catalog.setFavorite delete fid=" .. tostring(fid))
-    if fid then
-      local res, err = transport.request({
-        method = "POST",
-        path = "/v4/delete_songs",
-        router = "cloudlist.service.kugou.com",
-        body = {
-          listid = "2",
-          userid = tostring(session.userId),
-          token = session.token,
-          type = 0,
-          list_ver = 0,
-          data = {
-            { fileid = fid }
-          }
-        }
-      })
-      transport.debugLog("catalog.setFavorite delete res=" .. tostring(res and res.status) .. " err=" .. tostring(err))
-      discover.fileIdMap[hash:lower()] = nil
-    end
-    return true
-  end
 end
 
 return catalog

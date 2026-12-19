@@ -20,6 +20,7 @@ function plugin.call(operation, args)
             "search",
             "lyrics",
             "playlists",
+            "editPlaylists",
             "favorites",
             "homeFeed",
             "radio",
@@ -106,10 +107,17 @@ function plugin.call(operation, args)
     return discover.homeFeed()
   elseif operation == "playlists" then
     return playlists.list(args)
+  elseif operation == "createPlaylist" then
+    return playlists.create(args)
+  elseif operation == "addToPlaylist" then
+    return playlists.add(args)
+  elseif operation == "removeFromPlaylist" then
+    -- 宿主传入位置索引，酷狗删除要求 fileid，不能按索引猜测。
+    return { error = { code = 501 } }
   elseif operation == "favorites" then
-    return discover.favorites(args)
+    return playlists.favorites(args)
   elseif operation == "setFavorite" then
-    return catalog.setFavorite(args)
+    return playlists.setFavorite(args)
   end
 
   -- 未实现的操作返回空或报错

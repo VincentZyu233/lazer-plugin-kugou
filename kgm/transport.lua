@@ -184,4 +184,19 @@ function transport.request(options)
   return nil, "Invalid JSON payload: " .. tostring(resp.body)
 end
 
+-- 评论和云端写入均可从 hash 查询专辑、歌名及 album_audio_id。
+function transport.songResources(resource)
+  local res = transport.request({
+    method = "POST", path = "/v2/get_res_privilege/lite",
+    official = true, router = "media.store.kugou.com",
+    body = {
+      appid = tonumber(config.officialAppId), clientver = tonumber(config.officialClientVer),
+      area_code = 1, behavior = "play", need_hash_offset = 1,
+      relate = 1, resource = resource, vip = 1
+    }
+  })
+  if res and type(res.data) == "table" then return res.data end
+  return {}
+end
+
 return transport

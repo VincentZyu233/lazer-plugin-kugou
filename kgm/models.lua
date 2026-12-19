@@ -1,5 +1,27 @@
 local models = {}
 
+-- Lazer 加歌只传 hash。缓存最近解析的少量元数据，不持久化曲库。
+local writeMetadata, recent, cursor = {}, {}, 1
+
+function models.songMetadata(hash)
+  return writeMetadata[string.lower(hash)]
+end
+
+local function rememberSong(hash, name, albumId, audioId)
+  local key = string.lower(hash)
+  if not writeMetadata[key] then
+    if recent[cursor] then writeMetadata[recent[cursor]] = nil end
+    recent[cursor] = key
+    cursor = cursor % 512 + 1
+  end
+  local old = writeMetadata[key] or {}
+  writeMetadata[key] = {
+    name = name ~= "" and name or old.name,
+    albumId = tonumber(albumId) or old.albumId,
+    audioId = tonumber(audioId) or old.audioId
+  }
+end
+
 -- 内存缓存 hash -> album_audio_id
 models.songIdCache = {}
 
@@ -29,7 +51,7 @@ function models.song(raw)
       raw.hash_128, raw.hash_320, raw.hash_flac, raw.hash_high, raw.hash_super,
       raw.ResFileHash, raw.res_file_hash
     }
-    for _, h in ipairs(candidateHashes) do
+    for _, h in pairs(candidateHashes) do
       if h and type(h) == "string" and h ~= "" then
         models.cacheAudioId(h, audioId)
       end
@@ -118,6 +140,9 @@ function models.song(raw)
   end
 
   local albumName = raw.AlbumName or raw.album_name or (raw.albuminfo and raw.albuminfo.name) or ""
+  local displayName = songName
+  if #artists > 0 and songName ~= "" then displayName = artists[1].name .. " - " .. songName end
+  rememberSong(tostring(hash), displayName, albumId, audioId)
 
   return {
     id = tostring(hash),
@@ -236,7 +261,8 @@ function models.playlist(raw, currentSession)
   local creator = tostring(raw.list_create_userid or "0")
   local writable = currentSession ~= nil and tonumber(raw.type) == 0
     and (creator == "0" or creator == "" or creator == currentSession.userId)
-    and tonumber(raw.is_mine) ~= 0 and raw.list_create_gid ~= ""
+    and raw.is_mine ~= false and tonumber(raw.is_mine) ~= 0
+    and type(raw.list_create_gid) == "string" and raw.list_create_gid ~= ""
 
   return {
     id = tostring(raw.listid or raw.specialid or raw.id or ""),

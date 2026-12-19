@@ -5,9 +5,6 @@ local models = require("kgm.models")
 
 local discover = {}
 
--- 缓存歌曲 hash 到云端歌单 fileid 的映射 (用于取消喜欢时精确删除)
-discover.fileIdMap = {}
-
 -- 拉取私人漫游歌曲流
 function discover.getPersonalFmSongs(mode, songPoolId)
   local session = transport.getSession()
@@ -166,65 +163,6 @@ function discover.homeFeed()
     albums = {},
     featuredSongs = {}
   }
-end
-
--- 收藏歌曲列表 (favorites) - 对应酷狗云端“我喜欢”歌单 (listid = 2)
-function discover.favorites(args)
-  local session = transport.getSession()
-  if not session or not session.userId or session.userId == "0" or not session.token or session.token == "" then
-    transport.debugLog("discover.favorites no session")
-    return {}
-  end
-
-  local limit = tonumber(args and args.limit or 100)
-  local offset = tonumber(args and args.offset or 0)
-  local page = math.floor(offset / limit) + 1
-
-  transport.debugLog("discover.favorites start page=" .. tostring(page) .. " limit=" .. tostring(limit))
-
-  local res, err = transport.request({
-    method = "POST",
-    path = "/v4/get_list_all_file",
-    router = "cloudlist.service.kugou.com",
-    body = {
-      listid = 2, -- 酷狗“我喜欢”歌单
-      userid = tostring(session.userId),
-      token = session.token,
-      type = 0,
-      page = page,
-      pagesize = limit,
-      area_code = 1,
-      allplatform = 1,
-      show_cover = 1,
-      show_relate_goods = 0
-    }
-  })
-
-  local songs = {}
-  local list = res and res.data and res.data.info
-  transport.debugLog("discover.favorites res=" .. tostring(res and res.status) .. " rawCount=" .. tostring(list and #list or 0))
-
-  if list and type(list) == "table" then
-    for _, item in ipairs(list) do
-      local okSong, s = pcall(models.song, item)
-      if okSong and s and s.id and s.id ~= "" then
-        s.starred = true
-        local h = s.id:lower()
-        if item.fileid then
-          discover.fileIdMap[h] = item.fileid
-        end
-        table.insert(songs, s)
-      else
-        transport.debugLog("models.song fail: " .. tostring(s))
-      end
-    end
-  end
-
-  -- 酷狗云端“我喜欢”默认按添加时间正序返回，反转为最新收藏在前
-  models.reverseList(songs)
-
-  transport.debugLog("discover.favorites done songs=" .. tostring(#songs))
-  return songs
 end
 
 return discover
