@@ -10,6 +10,19 @@ function session.success(res)
     and (res.errcode == nil or tonumber(res.errcode) == 0)
 end
 
+-- 某些接口同时返回 error_code=0 与非零 errcode。Lua 中 0 为真，不能用 or 直接取第一个。
+function session.errorCode(res, http)
+  if http then return http end
+  if type(res) == "table" then
+    local code = tonumber(res.error_code)
+    if code and code ~= 0 then return code end
+    code = tonumber(res.errcode)
+    if code and code ~= 0 then return code end
+    if tonumber(res.status) == 401 then return 401 end
+  end
+  return 502
+end
+
 -- 与 KgUtils.CalcNewMid 一样，将 MD5 作为无符号整数转成十进制。
 -- 分段处理，避免 Lua number 丢失长设备标识的精度。
 local function deviceMid(dfid)
@@ -165,17 +178,18 @@ function session.adopt(data, qr)
   end
 end
 
-local function authRejected(res, http)
-  if http == 401 then return true end
-  if not res then return false end
-  local code = tonumber(res.error_code)
-  if not code or code == 0 then code = tonumber(res.errcode) end
-  if code == 30227 then return false end
+local function authRejected(res, code)
   if code == 401 then return true end
-  local message = string.lower(tostring(res.error_msg or res.errmsg or res.error or res.msg or ""))
-  for _, hint in ipairs({ "token过期", "token已过期", "token失效", "token无效",
-    "登录过期", "登录已过期", "登录失效", "登录已失效", "重新登录", "invalid token", "token expired" }) do
-    if string.find(message, hint, 1, true) then return true end
+  if not res or code == 30227 then return false end
+  for _, field in ipairs({ "error_msg", "errmsg", "error", "msg" }) do
+    if type(res[field]) == "string" then
+      local message = string.lower(res[field]):gsub("[ \t\r\n]", "")
+      for _, hint in ipairs({ "token过期", "token已过期", "token失效", "token已失效", "token无效",
+        "登录过期", "登录已过期", "登录失效", "登录已失效", "登录态过期", "登录态已过期",
+        "登录态失效", "登录态已失效", "重新登录", "invalidtoken", "tokenexpired" }) do
+        if string.find(message, hint, 1, true) then return true end
+      end
+    end
   end
   return false
 end
@@ -196,6 +210,10 @@ function session.read(path, body)
       local data = res.data
       if type(data) ~= "table" or type(data.info) ~= "table" then return nil, 502 end
       if data.userid and tostring(data.userid) ~= s.userId then return nil, 409 end
+      -- 空的歌单首页需要服务端明确给出总数，避免未确认的空响应覆盖宿主缓存。
+      if lists and body.page == 1 and #data.info == 0 and data.list_count == nil then
+        return nil, 502
+      end
       if body.listid and data.listid and tostring(data.listid) ~= tostring(body.listid) then
         return nil, 409
       end
@@ -206,9 +224,9 @@ function session.read(path, body)
       end
       return data
     end
-    local code = tonumber(res and (res.error_code or res.errcode)) or http or 502
+    local code = session.errorCode(res, http)
     transport.debugLog(path .. " page=" .. tostring(body.page) .. " code=" .. tostring(code))
-    if not authRejected(res, http) then return nil, code end
+    if not authRejected(res, code) then return nil, code end
     if attempt == 2 or not refresh(s) then return nil, 401 end
   end
 end

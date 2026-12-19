@@ -164,6 +164,49 @@ void main() {
   MusicId list(String id) => f.gateway.id(MusicEntityKind.playlist, id);
   final rejected = throwsA(isA<MusicGatewayException>());
 
+  for (final response in [
+    {'status': 0, 'error_code': 0, 'errcode': 401},
+    {'status': 0, 'error_msg': '', 'errmsg': 'Token 已失效'},
+    {'status': 0, 'msg': '登录态已过期'},
+    {'status': 401, 'error_code': 0},
+  ]) {
+    test('renew on explicit cloud rejection $response', () async {
+      f.rows.add(playlist(3));
+      f.respond = (u, b) {
+        if (u.path.endsWith('login_by_token'))
+          return ok({'userid': 7, 'token': 'new-session'});
+        if (b['token'] == 'fixture-token') return response;
+        return null;
+      };
+      expect((await f.gateway.playlists()).items.single.id.value, '3');
+      expect(f.requests, [
+        '/v7/get_all_list',
+        '/v5/login_by_token',
+        '/v7/get_all_list',
+      ]);
+    });
+  }
+
+  test(
+    'uninitialized libraries stay distinct from expired credentials',
+    () async {
+      f.respond = (u, b) => {
+        'status': 0,
+        'error_code': 0,
+        'errcode': 30227,
+        'msg': '请重新登录',
+      };
+      await expectLater(
+        f.gateway.playlists(),
+        throwsA(
+          isA<MusicGatewayException>().having((e) => e.code, 'code', 30227),
+        ),
+      );
+      expect(f.requests, ['/v7/get_all_list']);
+      expect(f.session['token'], 'fixture-token');
+    },
+  );
+
   test(
     'editPlaylists: private create then immediate add before list propagation',
     () async {
@@ -512,6 +555,7 @@ void main() {
           'data': {'info': []},
         },
         ok({}),
+        ok({'userid': 7, 'info': []}),
         ok({
           'info': {'unexpected': true},
         }),
@@ -632,7 +676,7 @@ void main() {
       f.respond = (uri, body) {
         switch (uri.path) {
           case '/v7/get_all_list':
-            return ok({'userid': uid, 'info': []});
+            return ok({'userid': uid, 'list_count': 0, 'info': []});
           case '/v4/get_list_all_file':
             return ok({
               'info': [
