@@ -2,8 +2,15 @@ local account = require("kgm.account")
 local catalog = require("kgm.catalog")
 local discover = require("kgm.discover")
 local playlists = require("kgm.playlists")
+local albums = require("kgm.albums")
+local collectionPage = require("kgm.collection_page")
 
 local plugin = {}
+
+local function resetCollections()
+  playlists.clear()
+  collectionPage.clear()
+end
 
 function plugin.call(operation, args)
   args = args or {}
@@ -11,6 +18,7 @@ function plugin.call(operation, args)
   -- 1. 平台元数据与能力声明
   if operation == "describe" then
     return {
+      pages = { collectionPage.spec() },
       providers = {
         {
           id = "kugou",
@@ -22,6 +30,7 @@ function plugin.call(operation, args)
             "playlists",
             "editPlaylists",
             "favorites",
+            "savedAlbums",
             "homeFeed",
             "radio",
             "recommendations",
@@ -35,10 +44,12 @@ function plugin.call(operation, args)
   end
 
   -- 2. 账号与登录相关
-  if operation == "session" then
+  if operation == "page_event" then
+    return collectionPage.event(args)
+  elseif operation == "session" then
     return account.session()
   elseif operation == "logout" then
-    playlists.clear()
+    resetCollections()
     return account.logout()
   elseif operation == "qrKey" then
     return account.qrKey()
@@ -46,7 +57,7 @@ function plugin.call(operation, args)
     return account.qrUrl(args)
   elseif operation == "qrCheck" then
     local status = account.qrCheck(args)
-    if status == 803 then playlists.clear() end
+    if status == 803 then resetCollections() end
     return status
   elseif operation == "sendCaptcha" then
     local ok, res = pcall(function() return account.sendCaptcha(args) end)
@@ -63,7 +74,7 @@ function plugin.call(operation, args)
       transport.debugLog("loginCaptcha failed")
       return nil
     end
-    if res and res.id then playlists.clear() end
+    if res and res.id then resetCollections() end
     return res
   end
 
@@ -96,6 +107,10 @@ function plugin.call(operation, args)
     return catalog.playlist(args)
   elseif operation == "playlistSongs" then
     return catalog.playlistSongs(args)
+  elseif operation == "album" then
+    return albums.detail(args)
+  elseif operation == "albumSongs" then
+    return albums.songs(args)
   elseif operation == "artist" then
     return catalog.artist(args)
   elseif operation == "artistSongs" then
@@ -111,6 +126,8 @@ function plugin.call(operation, args)
     return discover.homeFeed()
   elseif operation == "playlists" then
     return playlists.list(args)
+  elseif operation == "savedAlbums" then
+    return playlists.savedAlbums(args)
   elseif operation == "createPlaylist" then
     return playlists.create(args)
   elseif operation == "addToPlaylist" then

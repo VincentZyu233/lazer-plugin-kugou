@@ -9,6 +9,7 @@ import 'package:lazer_nextgen/cache/disk_cache.dart';
 import 'package:lazer_nextgen/data/catalog.dart';
 import 'package:lazer_nextgen/gateway/gateway.dart';
 import 'package:lazer_nextgen/plugins/lua_plugin_runtime.dart';
+import 'package:lazer_nextgen/plugins/plugin_extensions.dart';
 import 'package:lazer_nextgen/plugins/plugin_manifest.dart';
 
 typedef Json = Map<String, dynamic>;
@@ -26,6 +27,7 @@ Json playlist(int id, {int type = 0, int special = 0}) => {
 class Fixture {
   final rows = <Json>[];
   final requests = <String>[];
+  final pages = <LuaPluginPage>[];
   Json? Function(Uri, Json)? respond;
   late Directory dir;
   late LuaMusicGateway gateway;
@@ -35,6 +37,18 @@ class Fixture {
   Json get storage =>
       jsonDecode(File('${dir.path}/storage.json').readAsStringSync());
   Json get session => jsonDecode(storage['kg_session']);
+
+  String control(String prefix) => pages.single.elements
+      .firstWhere((element) => element.id?.startsWith(prefix) == true)
+      .id!;
+  String get pageText => pages.single.elements.map((e) => e.text).join('\n');
+  Future<void> event(String id, [String? value]) async {
+    await runtime.invoke('page_event', {
+      'page': pages.single.id,
+      'id': id,
+      'value': value,
+    });
+  }
 
   Future<Json> http(Json request) async {
     final url = Uri.parse(request['url']);
@@ -89,6 +103,12 @@ class Fixture {
       manifest: manifest,
       dataDirectory: dir.path,
       httpHandler: http,
+      onPageEdited: (spec) async => LuaPluginPageEditor.apply(
+        pages: pages,
+        pluginId: manifest.id,
+        pluginName: manifest.name,
+        spec: spec,
+      ),
       networkGranted: true,
       sources: {
         'main.lua': File('$root/main.lua').readAsStringSync(),
@@ -100,6 +120,8 @@ class Fixture {
     addTearDown(runtime.shutdown);
     await runtime.start();
     final describe = await runtime.invoke('describe', {});
+    pages.clear();
+    LuaPluginPageEditor.registerDescription(manifest, describe, pages);
     final declared = (describe as Map)['providers'][0]['capabilities'] as List;
     gateway = LuaMusicGateway(
       runtime: runtime,
@@ -247,6 +269,346 @@ void main() {
       );
       expect(f.requests, ['/v7/get_all_list']);
       expect(f.session['token'], 'fixture-token');
+    },
+  );
+
+  test(
+    'shield placeholders do not truncate later public songs or repeat a page',
+    () async {
+      final begins = <int>[];
+      f.respond = (uri, body) {
+        if (!uri.path.endsWith('/get_other_list_file_nofilt')) return null;
+        final first = int.parse(uri.queryParameters['begin_idx']!);
+        begins.add(first);
+        return ok({
+          'count': 104,
+          'begin_idx': first,
+          'songs': [
+            for (int i = first; i < first + 100 && i < 104; i++)
+              i == 1 || i == 99
+                  ? {'fileid': i, 'shield': 1}
+                  : {'hash': i.toString().padLeft(32, '0'), 'name': 'S$i'},
+          ],
+        });
+      };
+      final id = list('public-test');
+      final first = await f.gateway.playlistSongs(id);
+      final tail = await f.gateway.playlistSongs(id, offset: 100);
+      expect(first.items, hasLength(100));
+      expect(first.items.last.title, 'S101');
+      expect(tail.items.map((s) => s.title), ['S102', 'S103']);
+      expect(begins, [0, 100, 100]);
+      f.respond = (u, b) => ok({'songs': [], 'count': 5});
+      await expectLater(f.gateway.playlistSongs(id), rejected);
+    },
+  );
+
+  test(
+    'pending collections, rejected writes and stale buttons never trigger automatic retries',
+    () async {
+      var writes = 0;
+      f.respond = (u, b) {
+        if (u.path.endsWith('/album'))
+          return ok({
+            'lists': [
+              {'albumid': 11, 'albumname': 'Record'},
+            ],
+          });
+        if (u.path.endsWith('/add_list')) {
+          writes++;
+          return writes == 1 ? ok({}) : {'status': 0, 'error_code': 30227};
+        }
+        return null;
+      };
+      await f.event('query', 'Artist');
+      for (final message in ['尚未同步', '30227']) {
+        await f.event('albums');
+        await f.event(f.control('pick_'));
+        final button = f.control('confirm_');
+        await f.event(button);
+        await f.event(button);
+        expect(f.pageText, contains(message));
+      }
+      expect(writes, 2);
+      expect(f.requests, isNot(contains('/v5/login_by_token')));
+    },
+  );
+
+  test(
+    'saved albums are separate from created and subscribed lists across cloud pages',
+    () async {
+      expect(f.gateway.supports(MusicCapability.savedAlbums), isTrue);
+      f.rows.addAll([
+        for (var n = 3; n <= 100; n++) playlist(n),
+        {
+          ...playlist(101, type: 1),
+          'source': 2,
+          'musiclib_id': 42,
+          'list_create_listid': 77,
+          'list_create_gid': '',
+          'name': 'First',
+          'pic': 'http://img/{size}/1',
+          'count': 9,
+        },
+        {
+          ...playlist(102, type: 1),
+          'list_create_gid': '',
+          'list_create_listid': 91,
+          'name': 'Second',
+        },
+        {...playlist(103, type: 1), 'list_create_gid': '', 'musiclib_id': 42},
+        playlist(104, type: 1),
+      ]);
+      final lists = await f.gateway.playlists(limit: 100);
+      expect(lists.items, hasLength(99));
+      expect(lists.items.first.id.value, '100');
+      expect(lists.items.last.id.value, '104');
+      expect(lists.items.last.writable, isFalse);
+      final first = (await f.gateway.savedAlbums(limit: 1)).items.single;
+      expect(first.id.value, '42');
+      expect(first.title, 'First');
+      expect(first.songCount, 9);
+      expect(first.coverUrl, 'https://img/400/1');
+      expect(
+        (await f.gateway.savedAlbums(
+          offset: 1,
+          limit: 3,
+        )).items.single.id.value,
+        '91',
+      );
+      await expectLater(
+        f.gateway.addToPlaylist(list('101'), [song()]),
+        rejected,
+      );
+      expect(f.requests.where((s) => s.endsWith('/add_song')), isEmpty);
+    },
+  );
+
+  test(
+    'album detail and nested audio pages keep order for nonaligned offsets',
+    () async {
+      final album = f.gateway.id(MusicEntityKind.album, '42');
+      final sizes = <int>[], pages = <int>[];
+      f.respond = (uri, body) {
+        if (uri.path == '/kmr/v2/albums')
+          return ok([
+            {
+              'album_id': 42,
+              'album_name': 'Test',
+              'authors': [
+                {'author_id': 12, 'author_name': 'Artist'},
+              ],
+            },
+          ]);
+        if (uri.path != '/v1/album_audio/lite') return null;
+        sizes.add(body['pagesize']);
+        final page = body['page'] as int;
+        pages.add(page);
+        return ok({
+          'total': 103,
+          'songs': [
+            for (int i = (page - 1) * 50; i < page * 50 && i < 103; i++)
+              {
+                'base': {'album_audio_id': i + 1, 'audio_name': 'Track $i'},
+                'album_info': {
+                  'album_name': 'Test',
+                  'cover': 'http://img/{size}/1',
+                },
+                'authors': [
+                  {'author_name': 'Artist', 'author_id': 12},
+                ],
+                'audio_info': {
+                  'hash': i == 0 ? '' : i.toString().padLeft(32, '0'),
+                  'hash_128': hash,
+                  'duration': 7800,
+                },
+              },
+          ],
+        });
+      };
+      final detail = await f.gateway.album(album);
+      expect(detail.title, 'Test');
+      expect(detail.artists.single.id.value, '12');
+      final first = await f.gateway.albumSongs(album);
+      final tail = await f.gateway.albumSongs(album, offset: 100);
+      expect(first.items, hasLength(100));
+      expect(first.items.first.id.value, hash);
+      expect(first.items.first.duration.inMilliseconds, 7800);
+      expect(first.items.first.artists.single.name, 'Artist');
+      expect(first.items.last.title, 'Track 99');
+      expect(tail.items, hasLength(3));
+      expect(tail.items.last.title, 'Track 102');
+      final slice = await f.gateway.albumSongs(album, offset: 49, limit: 2);
+      expect(slice.items.map((s) => s.title), ['Track 49', 'Track 50']);
+      expect(pages, [1, 2, 3, 1, 2]);
+      expect(sizes, everyElement(50));
+    },
+  );
+
+  test(
+    'public search and subscription resolve the original gid without private writes',
+    () async {
+      f.rows.add({
+        ...playlist(33, type: 1),
+        'list_create_gid': 'public-favorites-test',
+      });
+      final ids = <String?>[];
+      f.respond = (uri, body) {
+        if (uri.path.endsWith('/special'))
+          return ok({
+            'lists': [
+              {
+                'gid': 'public-favorites-test',
+                'specialid': 33,
+                'specialname': 'Other',
+                'type': 0,
+                'is_mine': 1,
+                'is_def': 2,
+              },
+            ],
+          });
+        if (uri.path.endsWith('/get_other_list_file_nofilt')) {
+          ids.add(uri.queryParameters['global_collection_id']);
+          return ok({
+            'list_info': {
+              'name': 'Other',
+              'type': 0,
+              'is_mine': 1,
+              'is_edit': 1,
+            },
+            'songs': [
+              {'hash': hash, 'name': 'Artist - Track'},
+            ],
+          });
+        }
+        return null;
+      };
+      final pl = (await f.gateway.search('Other')).playlists.items.single;
+      expect(pl.id.value, 'public-favorites-test');
+      expect(pl.writable, isFalse);
+      expect(pl.isFavorites, isFalse);
+      expect((await f.gateway.playlist(pl.id)).writable, isFalse);
+      expect(
+        (await f.gateway.playlistSongs(pl.id)).items.single.title,
+        'Track',
+      );
+      final saved = (await f.gateway.playlists()).items.single;
+      expect(
+        (await f.gateway.playlistSongs(saved.id)).items.single.id.value,
+        hash,
+      );
+      expect(ids, [
+        'public-favorites-test',
+        'public-favorites-test',
+        'public-favorites-test',
+      ]);
+      expect(f.requests, isNot(contains('/v4/get_list_all_file')));
+      await expectLater(f.gateway.addToPlaylist(pl.id, [song()]), rejected);
+      expect(f.requests.where((s) => s.endsWith('/add_song')), isEmpty);
+    },
+  );
+
+  for (final kind in ['albums', 'playlists']) {
+    test(
+      'collection page confirms $kind once and checks cloud membership',
+      () async {
+        expect(f.pages.single.title, '酷狗收藏');
+        final album = kind == 'albums';
+        final writes = <Json>[];
+        f.respond = (uri, body) {
+          if (uri.path.endsWith('/album'))
+            return ok({
+              'lists': [
+                {
+                  'albumid': 42,
+                  'albumname': 'Record',
+                  'singers': [
+                    {'name': 'Artist', 'id': 67},
+                  ],
+                },
+              ],
+            });
+          if (uri.path.endsWith('/special'))
+            return ok({
+              'lists': [
+                {
+                  'specialid': 33,
+                  'gid': 'public-gid',
+                  'specialname': 'Playlist',
+                  'nickname': 'Owner',
+                },
+              ],
+            });
+          if (uri.path.endsWith('/add_list')) {
+            writes.add(body);
+            f.rows.add({
+              ...playlist(38, type: 1),
+              'source': album ? 2 : 1,
+              'list_create_gid': album ? '' : 'public-gid',
+              'list_create_listid': album ? 42 : 1,
+            });
+            return ok({'userid': 7});
+          }
+          return null;
+        };
+        await f.event('query', 'Synthetic search');
+        await f.event(kind);
+        expect(f.pageText, contains(album ? 'Artist' : 'Owner'));
+        await f.event(f.control('pick_'));
+        final stale = f.control('confirm_');
+        await f.event(f.control('cancel_'));
+        await f.event(stale);
+        await f.event(f.control('pick_'));
+        expect(writes, isEmpty);
+        final confirm = f.control('confirm_');
+        await f.event(confirm);
+        expect(f.pageText, contains('已收藏'));
+        await f.event(confirm);
+        await f.event(kind);
+        await f.event(f.control('pick_'));
+        await f.event(f.control('confirm_'));
+        expect(f.pageText, contains('已经收藏'));
+        final body = writes.single;
+        expect(body['type'], 1);
+        expect(body['source'], album ? 2 : 1);
+        expect(body['name'], album ? 'Record' : 'Playlist');
+        expect(body['list_create_userid'], album ? '67' : '7');
+        expect(body['list_create_listid'], album ? '42' : '1');
+        expect(body['list_create_gid'], album ? '' : 'public-gid');
+        expect(f.storage.toString(), isNot(contains('Synthetic search')));
+      },
+    );
+  }
+
+  test(
+    'missing gid, stale confirmation and logout cannot save a collection',
+    () async {
+      f.respond = (u, b) => u.path.endsWith('/special')
+          ? ok({
+              'lists': [
+                {'specialid': 3, 'specialname': 'No gid'},
+              ],
+            })
+          : null;
+      await f.event('query', 'Other');
+      await f.event('playlists');
+      expect(f.pageText, contains('没有可收藏'));
+      f.respond = (u, b) => u.path.endsWith('/special')
+          ? ok({
+              'lists': [
+                {'gid': 'other-gid', 'specialname': 'Other'},
+              ],
+            })
+          : null;
+      await f.event('playlists');
+      await f.event(f.control('pick_'));
+      final old = f.control('confirm_');
+      await f.gateway.logout();
+      await f.event(old);
+      await f.event('query', 'New');
+      await f.event('playlists');
+      expect(f.pageText, contains('请先登录'));
+      expect(f.requests.where((s) => s.endsWith('/add_list')), isEmpty);
     },
   );
 

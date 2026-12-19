@@ -4,9 +4,27 @@ local transport = require("kgm.transport")
 local models = require("kgm.models")
 local discover = require("kgm.discover")
 local playlists = require("kgm.playlists")
+local auth = require("kgm.session")
+local trackPages = require("kgm.track_pages")
 local krc = require("kgm.krc")
 
 local catalog = {}
+
+-- 歌单收藏需要搜索结果的 gid，不能拿数字 specialid 当作全局 ID。
+function catalog.searchCollections(kind, query, page, limit)
+  local res = transport.request({
+    path = kind == "album" and "/v1/search/album" or "/v1/search/special",
+    params = {
+      keyword = query, page = tostring(page), pagesize = tostring(limit),
+      platform = "AndroidFilter", iscorrection = "1"
+    },
+    router = "complexsearch.kugou.com"
+  })
+  if res and tonumber(res.status) == 1 and type(res.data) == "table"
+    and type(res.data.lists) == "table" then
+    return res.data.lists, tonumber(res.data.total)
+  end
+end
 
 -- 搜索歌曲、歌手、专辑与歌单
 function catalog.search(args)
@@ -67,18 +85,7 @@ function catalog.search(args)
 
   -- 3. 搜索专辑
   local albumList = {}
-  local albumRes, _ = transport.request({
-    path = "/v1/search/album",
-    params = {
-      keyword = query,
-      page = tostring(page),
-      pagesize = tostring(limit),
-      platform = "AndroidFilter",
-      iscorrection = "1"
-    },
-    router = "complexsearch.kugou.com"
-  })
-  local rawAlbums = albumRes and albumRes.data and albumRes.data.lists
+  local rawAlbums = catalog.searchCollections("album", query, page, limit)
   if rawAlbums and type(rawAlbums) == "table" then
     for _, item in ipairs(rawAlbums) do
       local alb = models.album(item)
@@ -90,18 +97,7 @@ function catalog.search(args)
 
   -- 4. 搜索歌单
   local playlistList = {}
-  local specialRes, _ = transport.request({
-    path = "/v1/search/special",
-    params = {
-      keyword = query,
-      page = tostring(page),
-      pagesize = tostring(limit),
-      platform = "AndroidFilter",
-      iscorrection = "1"
-    },
-    router = "complexsearch.kugou.com"
-  })
-  local rawSpecials = specialRes and specialRes.data and specialRes.data.lists
+  local rawSpecials = catalog.searchCollections("playlist", query, page, limit)
   if rawSpecials and type(rawSpecials) == "table" then
     for _, item in ipairs(rawSpecials) do
       local pl = models.playlist(item)
@@ -525,12 +521,28 @@ function catalog.comments(args)
   }
 end
 
+-- 与 RawPlaylistApi.GetPlaylistSongsAsync 一致，走默认网关，不设置 x-router。
+local function publicPlaylist(gid, offset, limit)
+  local res, http = transport.request({
+    path = "/pubsongs/v2/get_other_list_file_nofilt",
+    params = {
+      area_code = "1", begin_idx = tostring(offset), plat = "1",
+      type = "1", mode = "1", personal_switch = "1", pagesize = tostring(limit),
+      extend_fields = "abtags,hot_cmt,popularization", global_collection_id = gid
+    }
+  })
+  if not auth.success(res) or type(res.data) ~= "table" then
+    return nil, auth.errorCode(res, http)
+  end
+  return res.data
+end
+
 -- 获取歌单详情 (支持私人自建歌单与公共特辑歌单)
 function catalog.playlist(args)
   local specialId = tostring(args and args.id or "")
   if specialId == "" then return nil end
 
-  if specialId == "__lazer_favorites__" or specialId:find("favorites") then
+  if specialId == "__lazer_favorites__" then
     return {
       id = specialId,
       name = "我喜欢",
@@ -539,6 +551,13 @@ function catalog.playlist(args)
     }
   end
 
+  if not models.positiveId(specialId) then
+    local data, code = publicPlaylist(specialId, 0, 1)
+    local item = data and models.playlist(data.list_info)
+    if not item then return { error = { code = tonumber(code) or 502 } } end
+    item.id = specialId
+    return item
+  end
   local own = playlists.find(specialId)
   if own then return own end
 
@@ -560,7 +579,7 @@ end
 -- 获取歌单内部歌曲 (支持用户私人自建歌单与公共特辑歌单)
 function catalog.playlistSongs(args)
   local specialId = tostring(args and args.id or "")
-  if specialId == "__lazer_favorites__" or specialId:find("favorites") then
+  if specialId == "__lazer_favorites__" then
     return playlists.favorites(args)
   end
 
@@ -568,13 +587,12 @@ function catalog.playlistSongs(args)
   local offset = tonumber(args and args.offset or 0)
   local page = math.floor(offset / limit) + 1
 
-  transport.debugLog("catalog.playlistSongs start id=" .. specialId .. " page=" .. tostring(page) .. " limit=" .. tostring(limit))
-
   local session = transport.getSession()
   local songs = {}
+  local gid = playlists.subscriptionGid(specialId)
 
   -- 1. 优先尝试作为当前用户的私人歌单拉取 (/v4/get_list_all_file)
-  if session and session.userId and session.userId ~= "0" and session.token and session.token ~= "" then
+  if not gid and session and session.userId and session.userId ~= "0" and session.token and session.token ~= "" then
     local listIdNum = tonumber(specialId)
     if listIdNum and listIdNum > 0 then
       local private = playlists.privateSongs(specialId, page, limit)
@@ -583,30 +601,24 @@ function catalog.playlistSongs(args)
   end
 
   -- 2. 若不是私人歌单或返回空，尝试作为公共特辑歌单拉取 (/pubsongs/v2/get_other_list_file_nofilt 与 /api/v5/special/song)
-  local pubRes, pubErr = transport.request({
-    path = "/pubsongs/v2/get_other_list_file_nofilt",
-    params = {
-      area_code = "1",
-      begin_idx = tostring(offset),
-      plat = "1",
-      type = "1",
-      mode = "1",
-      personal_switch = "1",
-      pagesize = tostring(limit),
-      global_collection_id = specialId
-    },
-    router = "pubsongs.kugou.com"
-  })
-
-  local pubInfo = pubRes and pubRes.data and (pubRes.data.info or pubRes.data.song_list)
-  if pubInfo and type(pubInfo) == "table" and #pubInfo > 0 then
+  local publicId = gid or specialId
+  if gid or not models.positiveId(publicId) then
+    return trackPages.read("playlist:" .. publicId, args, 100, function(first, size)
+      local data, code = publicPlaylist(publicId, first, size)
+      if not data then return nil, nil, code end
+      if data.begin_idx and tonumber(data.begin_idx) ~= first then return nil, nil, 502 end
+      return data.songs or data.info or data.song_list, tonumber(data.count)
+    end, models.song)
+  end
+  local data = publicPlaylist(publicId, offset, limit)
+  local pubInfo = data and (data.songs or data.info or data.song_list)
+  if type(pubInfo) == "table" and #pubInfo > 0 then
     for _, item in ipairs(pubInfo) do
       local okSong, s = pcall(models.song, item)
       if okSong and s and s.id and s.id ~= "" then
         table.insert(songs, s)
       end
     end
-    transport.debugLog("catalog.playlistSongs hit pubsongs count=" .. tostring(#songs))
     return songs
   end
 

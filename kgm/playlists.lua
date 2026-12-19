@@ -172,6 +172,33 @@ local function write(session, path, body)
   return type(res.data) == "table" and res.data or {}
 end
 
+-- 与 PlaylistClient.CollectAlbumAsync / CollectPlaylistAsync 使用同一云端入口。
+-- 仅接受从搜索结果选定并确认的目标，先查重；写后只读回查，绝不重复提交。
+function playlists.collect(target, expectedSession)
+  local session = signedIn()
+  if not session or expectedSession ~= session then return nil, 401 end
+  local album = target.kind == "album"
+  local id = album and validId(target.id) or nil
+  local gid = not album and models.collectionGid(target.id) or nil
+  if type(target.name) ~= "string" or target.name == ""
+    or not (id or (target.kind == "playlist" and gid)) then return nil, 400 end
+  local function contains(lists)
+    return (album and lists.albumIds[id]) or (not album and lists.gids[gid])
+  end
+  local before, code = current(session, true)
+  if not before then return nil, code end
+  if contains(before) then return "existing" end
+  local data, err = write(session, "/cloudlist.service/v5/add_list", {
+    total_ver = 0, name = target.name, type = 1, source = album and 2 or 1, is_pri = 0,
+    list_create_userid = album and (validId(target.authorId) or "0") or session.userId,
+    list_create_listid = id or "1", list_create_gid = gid or "", from_shupinmv = 0
+  })
+  if not data then return nil, err end
+  local after = current(session, true)
+  if after and contains(after) then return "saved" end
+  return "pending"
+end
+
 function playlists.create(args)
   local session = signedIn()
   if not session then return failure(401) end
