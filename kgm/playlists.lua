@@ -5,7 +5,7 @@ local covers = require("kgm.playlist_covers")
 
 local playlists = {}
 local pageSize = 100
-local snapshot, justCreated
+local snapshot, justCreated, createdHistory
 
 local function failure(code)
   return { error = { code = tonumber(code) or 502 } }
@@ -43,13 +43,12 @@ local function appendAll(target, source)
 end
 
 -- 宿主按返回数组长度判断是否翻页。先收齐原始页，再过滤红心、排序和切片。
-local function loadLists(session)
+local function loadLists(session, started)
   local pinned, created, subscribed, byId = {}, {}, {}, {}
   local albums, albumIds, gids, subscriptions = {}, {}, {}, {}
   local coverInfo, gidsById = {}, {}
   local likeId
   local count, total = 0, nil
-  local started = host.now()
   for page = 1, 200 do
     if host.now() - started > 20000 then return nil, 504 end
     local data, err = auth.read("/v7/get_all_list", {
@@ -105,12 +104,14 @@ local function loadLists(session)
     end
 
     if (total and count == total) or (not total and #rows < pageSize) then
+      local systemOnly = not total and count > 0 and count == #pinned + (likeId and 1 or 0)
       appendAll(pinned, models.reverseList(created))
       appendAll(pinned, subscribed)
       return {
         userId = session.userId, session = session, items = pinned, byId = byId,
         albums = albums, albumIds = albumIds, gids = gids, subscriptions = subscriptions,
-        likeId = likeId, coverInfo = coverInfo, created = created, gidsById = gidsById
+        likeId = likeId, coverInfo = coverInfo, created = created, gidsById = gidsById,
+        systemOnly = systemOnly
       }
     end
     -- 避免同一页被重复返回，或将中途截断的列表当作完整结果。
@@ -119,11 +120,35 @@ local function loadLists(session)
   return nil, 502
 end
 
-local function current(session, reload)
-  if reload or not snapshot or snapshot.session ~= session or snapshot.userId ~= session.userId then
-    local lists, code = loadLists(session)
+-- 写操作会使快照失效。独立保留曾有普通自建歌单的事实，不持久化歌单内容。
+-- 缺总数且突然只剩系统项时只复查一次。30 秒后新的读取仍如此，允许同步真实删除。
+local function refreshLists(session, writeId)
+  local started = host.now()
+  local history = createdHistory
+  if history and (history.session ~= session or history.uid ~= session.userId) then history = nil end
+  for attempt = 1, 2 do
+    local lists, code = loadLists(session, started)
     if not lists then return nil, code end
-    snapshot = lists
+    if not history or not lists.systemOnly or (history.since and started - history.since >= 30000) then
+      createdHistory = #lists.created > 0 and { session = session, uid = session.userId } or nil
+      snapshot = lists
+      return lists
+    end
+    if attempt == 2 or (history.since and started >= history.since) then
+      -- 只允许已核实的新建 ID 继续加歌，存疑的列表不能用来更新快照。
+      if writeId and not lists.byId[writeId] and recentCreation(session, writeId) then return lists end
+      return nil, 502
+    end
+    history.since = started
+    transport.debugLog("get_all_list system-only without total, rechecking")
+    if host.sleep then host.sleep(350) end
+  end
+  return nil, 502
+end
+
+local function current(session, reload, writeId)
+  if reload or not snapshot or snapshot.session ~= session or snapshot.userId ~= session.userId then
+    return refreshLists(session, writeId)
   end
   return snapshot
 end
@@ -276,7 +301,7 @@ end
 -- fileid 只在一个账号的一份歌单内有效，禁止普通歌单覆盖红心映射。
 local favoriteSession, favoriteUser, favoriteList, favoriteIds
 function playlists.clear()
-  snapshot, justCreated = nil, nil
+  snapshot, justCreated, createdHistory = nil, nil, nil
   favoriteSession, favoriteUser, favoriteList, favoriteIds = nil, nil, nil, nil
   models.clearSongMetadata()
   covers.clear()
@@ -433,7 +458,7 @@ function playlists.add(args)
   if not session then return failure(401) end
   local id = tostring(args.playlist or "")
   if not validId(id) then return failure(400) end
-  local lists, code = current(session, true)
+  local lists, code = current(session, true, id)
   if not lists then return failure(code) end
   local item = lists.byId[id]
   if item then

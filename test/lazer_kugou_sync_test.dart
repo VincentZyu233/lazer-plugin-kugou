@@ -1,9 +1,12 @@
 // Run in Lazer 2.1.300 with the synthetic HTTP fixture, never a real account.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lazer_nextgen/cache/disk_cache.dart';
+import 'package:lazer_nextgen/data/catalog.dart';
 import 'package:lazer_nextgen/gateway/gateway.dart';
 
 import 'lazer_kugou_contract_test.dart' as kg;
 
+const _lists = '/v7/get_all_list';
 const _files = '/v4/get_list_all_file';
 const _add = '/cloudlist.service/v6/add_song';
 
@@ -21,6 +24,75 @@ void main() {
 
   MusicId song(int id) => f.gateway.id(MusicEntityKind.song, _hash(id));
   final rejected = throwsA(isA<MusicGatewayException>());
+
+  final system = [kg.playlist(1, special: 1), kg.playlist(2, special: 2)];
+
+  test('rechecks system-only data once even after a write', () async {
+    f.rows.addAll([...system, kg.playlist(42)]);
+    var reads = 0;
+    f.respond = (uri, body) {
+      if (uri.path == _add) return kg.ok({'listid': 42, 'info': [_row(4)]});
+      if (uri.path == _lists && ++reads == 2) return kg.ok({'info': system});
+      return null;
+    };
+    await f.gateway.addToPlaylist(list(42), [song(4)]);
+    final fresh = await f.gateway.playlists();
+    expect(fresh.items.map((v) => v.id.value), ['1', '42']);
+    expect(reads, 3);
+    expect(f.requests.where((p) => p == _add), hasLength(1));
+    expect(f.requests, isNot(contains('/v5/login_by_token')));
+  });
+
+  test('keep cached playlists through partial reads after renewal', () async {
+    await f.gateway.checkSession();
+    final cache = DiskCache(directory: () async => f.dir);
+    addTearDown(cache.settle);
+    final catalog = Catalog(gateway: f.gateway, cache: cache);
+    Future<List<String>> sync() async {
+      await catalog.invalidateCollections(7);
+      final result = await catalog.platformCollections(f.gateway);
+      return result.created.map((v) => v.name).toList();
+    }
+
+    f.rows.addAll([...system, kg.playlist(42)]);
+    expect(await sync(), ['List 1', 'List 42']);
+    f.rows.removeLast();
+    f.respond = (uri, body) {
+      if (uri.path == '/v5/login_by_token') {
+        return kg.ok({'userid': 7, 'token': 'renewed'});
+      }
+      if (uri.path != _lists) return null;
+      if (body['token'] != 'renewed') {
+        return {'status': 401, 'body': 'unauthorized'};
+      }
+      return kg.ok({'info': system});
+    };
+    expect(await sync(), ['List 1', 'List 42']);
+    await expectLater(f.gateway.playlists(), rejected);
+    expect(f.requests.where((p) => p == '/v5/login_by_token'), hasLength(1));
+    f.respond = null;
+    expect(await sync(), ['List 1']);
+    f.rows.clear();
+    expect(await sync(), isEmpty);
+  });
+
+  test('a first or different account may have only system lists', () async {
+    f.respond = (uri, body) {
+      if (uri.path == '/v7/login_by_verifycode') {
+        return kg.ok({'userid': 8, 'token': 'second'});
+      }
+      if (uri.path == _lists && f.rows.isEmpty) return kg.ok({'info': system});
+      return null;
+    };
+    expect((await f.gateway.playlists()).items.single.id.value, '1');
+    f.rows.add(kg.playlist(42));
+    expect((await f.gateway.playlists()).items.single.id.value, '42');
+    await f.gateway.loginWithCaptcha('13000000000', '123456');
+    f.rows.clear();
+    f.requests.clear();
+    expect((await f.gateway.playlists()).items.single.id.value, '1');
+    expect(f.requests, [_lists]);
+  });
 
   test('a new ID found by lookup survives an older list during add', () async {
     f.rows.add({...kg.playlist(9), 'name': 'New'});
