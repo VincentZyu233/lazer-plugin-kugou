@@ -57,9 +57,16 @@ function models.songCover(raw)
     or coverUrl(raw.cover) or coverUrl(raw.sizable_cover) or coverUrl(trans.union_cover)
 end
 
+local hashFields = {
+  "FileHash", "hash", "AudioHash", "HQFileHash", "SQFileHash", "hash_128", "hash_320", "hash_flac"
+}
+
+-- 部分接口会把无此音质的字段填成空串。歌曲和封面按同一优先级选取可用标识。
 function models.songHash(raw)
-  return raw.FileHash or raw.hash or raw.AudioHash or raw.HQFileHash or raw.SQFileHash
-    or raw.hash_128 or raw.hash_320 or raw.hash_flac
+  for _, field in ipairs(hashFields) do
+    local value = raw[field]
+    if type(value) == "string" and value ~= "" and not value:find("[ \t\r\n]") then return value end
+  end
 end
 
 -- 歌曲实体转换
@@ -67,7 +74,7 @@ function models.song(raw)
   if not raw or type(raw) ~= "table" then return nil end
 
   local hash = models.songHash(raw)
-  if not hash or hash == "" then return nil end
+  if not hash then return nil end
 
   -- 记录 album_audio_id 映射 (仅记录真实的 album_audio_id / mixsongid，避免旧 audio_id 污染导致评论区 0 条评论)
   local audioId = raw.album_audio_id or raw.AlbumAudioId or raw.mixsongid or raw.MixSongID
