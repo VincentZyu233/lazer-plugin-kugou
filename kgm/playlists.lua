@@ -116,6 +116,15 @@ local function current(session, reload)
   return snapshot
 end
 
+local function readSongs(id, page, limit, optional)
+  local data, code = auth.read("/v4/get_list_all_file", {
+    listid = tonumber(id), type = 0, page = page, pagesize = limit,
+    area_code = 1, allplatform = 1, show_cover = 1, show_relate_goods = 0
+  }, optional)
+  if not data then return nil, code end
+  return data.info
+end
+
 local function listPage(args, key)
   local session = signedIn()
   if not session then return failure(401) end
@@ -123,7 +132,7 @@ local function listPage(args, key)
   local limit = math.max(1, math.floor(tonumber(args.limit) or 50))
   local lists, code = current(session, offset == 0)
   if not lists then return failure(code) end
-  if key == "items" and offset == 0 then covers.apply(lists) end
+  if key == "items" and offset == 0 then covers.apply(lists, readSongs) end
   local items = {}
   local source = lists[key]
   for i = offset + 1, math.min(offset + limit, #source) do
@@ -277,15 +286,6 @@ local function favoriteListId(session)
   return "2"
 end
 
-local function readSongs(id, page, limit)
-  local data, code = auth.read("/v4/get_list_all_file", {
-    listid = tonumber(id), type = 0, page = page, pagesize = limit,
-    area_code = 1, allplatform = 1, show_cover = 1, show_relate_goods = 0
-  })
-  if not data then return nil, code end
-  return data.info
-end
-
 function playlists.privateSongs(id, page, limit)
   local rows, code = readSongs(id, page, limit)
   local s = transport.getSession()
@@ -295,6 +295,9 @@ function playlists.privateSongs(id, page, limit)
     return nil
   end
   if #rows == 0 and not known then return nil end
+  if known and page == 1 and limit == pageSize then
+    covers.observe(snapshot, id, rows)
+  end
   local songs = {}
   for _, item in ipairs(rows) do
     local song = models.song(item)
@@ -389,6 +392,7 @@ local function addSongs(session, id, hashes, favorite, coverInfo)
   local ids = favorite and favoriteMap(session, id) or nil
   added(result.info, pending, ids)
   local confirmed = not next(pending) and #data == 1 and data[1].hash
+  local readBack
   -- 重复歌曲有时不出现在新增明细中。只在能确认所有目标歌曲都存在时返回成功。
   if next(pending) then
     -- 新歌单的曲目可能比写入响应晚一步可见。只补一次读取，不重放加歌。
@@ -398,14 +402,17 @@ local function addSongs(session, id, hashes, favorite, coverInfo)
       local rows, err = readSongs(id, 1, 500)
       if not rows then return failure(err) end
       added(rows, pending, ids)
-      if not next(pending) then break end
+      if not next(pending) then
+        readBack = rows
+        break
+      end
     end
     if next(pending) then
       transport.debugLog("add_song unconfirmed after read-back")
       return failure(409)
     end
   end
-  if coverInfo then covers.added(session, id, coverInfo, confirmed) end
+  if coverInfo then covers.added(session, id, coverInfo, confirmed, readBack) end
   return true
 end
 

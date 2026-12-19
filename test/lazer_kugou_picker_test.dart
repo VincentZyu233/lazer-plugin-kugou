@@ -28,6 +28,80 @@ class _ActiveState extends AppState {
 }
 
 void main() {
+  test(
+    'AppState updates the library after adding and after a forced refresh',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final f = kg.Fixture();
+      await f.start();
+      await f.gateway.checkSession();
+      final state = _ActiveState(
+        Catalog(
+          gateway: f.gateway,
+          cache: DiskCache(directory: () async => f.dir),
+        ),
+      );
+      addTearDown(() {
+        state.dispose();
+        state.localLibrary.dispose();
+      });
+      const first = '0123456789abcdef0123456789abcdef';
+      const second = 'abcdef0123456789abcdef0123456789';
+      const firstArt = 'https://img.kugou.com/400/first.jpg';
+      const secondArt = 'https://img.kugou.com/400/second.jpg';
+      final row = {...kg.playlist(4), 'count': 0, 'pic': ''};
+      f.rows.add(row);
+      final tracks = <kg.Json>[];
+      var failProbe = false;
+      f.respond = (uri, body) {
+        if (uri.path == '/v2/get_res_privilege/lite') {
+          return kg.ok([
+            {'hash': first, 'name': 'First', 'cover': firstArt},
+          ]);
+        }
+        if (uri.path.endsWith('/add_song')) {
+          tracks.add({'hash': first, 'cover': firstArt, 'fileid': 1});
+          row['count'] = tracks.length;
+          return kg.ok({
+            'listid': 4,
+            'info': [
+              {'hash': first, 'fileid': 1},
+            ],
+          });
+        }
+        if (uri.path == '/v4/get_list_all_file' && body['listid'] == 4) {
+          if (failProbe) return {'status': 503, 'body': 'offline'};
+          return kg.ok({'listid': 4, 'info': tracks});
+        }
+        return null;
+      };
+      await state.refreshCollections(force: true);
+      final target = state.collections.created.single;
+      String? railArt() =>
+          state.libraryPlaylists.singleWhere((p) => p.id == target.id).coverUrl;
+      expect(railArt(), isNull);
+      await state.addSongToCloudPlaylist(
+        target.id,
+        f.gateway.id(MusicEntityKind.song, first).cacheKey,
+      );
+      expect(railArt(), firstArt);
+      tracks.add({'hash': second, 'cover': secondArt, 'fileid': 2});
+      row['count'] = tracks.length;
+      failProbe = true;
+      await state.refreshCollections(force: true);
+      expect(state.collectionsError, isNull);
+      expect(railArt(), firstArt);
+      failProbe = false;
+      await state.refreshCollections(force: true);
+      expect(railArt(), secondArt);
+      expect(
+        (await state.catalog.cachedUserCollections(7))!.created.single.coverUrl,
+        secondArt,
+      );
+      expect(f.requests.where((p) => p.endsWith('/add_song')), hasLength(1));
+    },
+  );
+
   testWidgets(
     'refresh replaces cached subscriptions in the real playlist picker',
     (tester) async {

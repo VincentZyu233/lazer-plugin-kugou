@@ -195,7 +195,7 @@ local function authRejected(res, code)
 end
 
 -- 只允许这两个只读接口刷新后重试一次。写入超时或被拒时绝不重放。
-function session.read(path, body)
+function session.read(path, body, optional)
   local s = transport.getSession()
   local lists = path == "/v7/get_all_list"
   if not lists and path ~= "/v4/get_list_all_file" then return nil, 400 end
@@ -226,7 +226,8 @@ function session.read(path, body)
     end
     local code = session.errorCode(res, http)
     transport.debugLog(path .. " page=" .. tostring(body.page) .. " code=" .. tostring(code))
-    if not authRejected(res, code) then return nil, code end
+    -- 资料库补图只尝试一次，不消耗正常读取歌单时的登录续期机会。
+    if optional or not authRejected(res, code) then return nil, code end
     if attempt == 2 or not refresh(s) then return nil, 401 end
   end
 end
