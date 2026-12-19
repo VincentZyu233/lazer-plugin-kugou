@@ -1,7 +1,7 @@
 # 🎵 Lazer Kugou Music Plugin (酷狗音乐插件)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Version: 0.3.1](https://img.shields.io/badge/Version-0.3.1-brightgreen.svg?style=flat-square)](manifest.json)
+[![Version: 0.3.2](https://img.shields.io/badge/Version-0.3.2-brightgreen.svg?style=flat-square)](manifest.json)
 [![Lazer 2.1.300](https://img.shields.io/badge/Lazer-2.1.300-orange.svg?style=flat-square)](https://github.com/Sunrise-codes/Lazer/tree/v2.1.300)
 
 [Lazer](https://github.com/Sunrise-codes/Lazer) 跨平台音乐播放器的第三方酷狗音乐 Lua Gateway 插件。
@@ -18,7 +18,7 @@
   - **双重登录**：支持酷狗音乐手机 App **Web 扫码登录**与**手机短信验证码登录**。
   - **个性化推荐**：支持每日推荐歌曲（`homeFeed`）、发现歌单广场与排行榜。
   - 支持同步「我喜欢」、收藏的专辑和订阅歌单。可在「酷狗收藏」插件页搜索并收藏专辑和公开歌单。
-  - 支持创建公开或私密的酷狗歌单，也可以直接把歌曲加入自建歌单。
+  - 支持创建公开或私密的酷狗歌单，也可以直接把歌曲加入自建歌单。加歌后或刷新音乐库时，插件会尝试用首曲的专辑图补上歌单封面。
 - 插件以 Lua 实现，无需安装额外的原生动态库。
 
 ---
@@ -62,7 +62,9 @@
 
 「我喜欢」单独显示，点红心会写入这里。「默认收藏」在歌单列表置顶，可编辑时也能作为加歌目标。普通自建歌单按新建在前显示，订阅歌单只读并保留原有顺序。手动调整过音乐库顺序时，Lazer 会使用保存的顺序。
 
-从 v0.3.0 更新后，请重启 Lazer，在「音乐库」点击「刷新歌单」，再重新打开「添加到歌单」。如果酷狗手机端已经出现刚新建的空歌单，请选中它重新加歌，避免重复创建。
+升级后请彻底退出再启动 Lazer，在「音乐库」点击「刷新歌单」。如果酷狗手机端已经出现刚新建的空歌单，请选中它重新加歌，避免重复创建。
+
+对于缺图或酷狗明确标为自动封面的自建歌单，插件会按歌单详情的显示顺序，取首页第一首有图歌曲的封面。自定义封面保持原样。缺图歌单较多时，可以先打开目标歌单，再点「刷新歌单」。Lazer 2.1.300 已打开的详情页可能仍显示旧图，切换到其他页面后从左侧重新打开即可。
 
 联网失败或登录失效时，Lazer 有同一账号的可用缓存就会保留上次同步的歌单。若歌单没有更新，先恢复联网并刷新资料库，仍提示登录失效时再重新登录。更新插件后若出现网络授权提示，请按需授权。
 
