@@ -3,6 +3,10 @@ local transport = require("kgm.transport")
 local pages = {}
 local cursor
 
+function pages.clear()
+  cursor = nil
+end
+
 local function failure(code)
   return { error = { code = tonumber(code) or 502 } }
 end
@@ -14,9 +18,11 @@ function pages.read(key, args, size, fetch, convert)
   local offset = math.max(0, math.floor(tonumber(args.offset) or 0))
   local uid = transport.getSession().userId
   local index, visible = 0, 0
-  if cursor and cursor.uid == uid and cursor.key == key and offset == cursor.visible then
+  if cursor and cursor.uid == uid and cursor.key == key and cursor.size == size and offset == cursor.visible then
     index, visible = cursor.index, cursor.visible
     if cursor.done then return {} end
+  else
+    cursor = nil
   end
   local started, songs = host.now(), {}
   for _ = 1, 200 do
@@ -30,15 +36,15 @@ function pages.read(key, args, size, fetch, convert)
     for i = index - first + 1, #rows do
       local row = rows[i]
       if type(row) ~= "table" then return failure(502) end
-      local song = convert(row)
+      local song, placeholder = convert(row)
       if song then
         visible = visible + 1
         if visible > offset then table.insert(songs, song) end
         if #songs == limit then
-          cursor = { key = key, uid = uid, index = first + i, visible = visible, done = done and i == #rows }
+          cursor = { key = key, uid = uid, size = size, index = first + i, visible = visible, done = done and i == #rows }
           return songs
         end
-      elseif not row.shield then
+      elseif not row.shield and not placeholder then
         return failure(502)
       end
     end

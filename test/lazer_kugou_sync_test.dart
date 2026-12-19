@@ -25,6 +25,79 @@ void main() {
   MusicId song(int id) => f.gateway.id(MusicEntityKind.song, _hash(id));
   final rejected = throwsA(isA<MusicGatewayException>());
 
+  for (final n in [101, 205]) {
+    test('private paging skips shields without losing tracks at $n', () async {
+      f.rows.add({...kg.playlist(42), 'count': n, 'is_custom_pic': 1});
+      final hidden = {37, if (n > 101) 102, if (n > 101) 200};
+      final raw = [
+        for (var i = 1; i <= n; i++)
+          if (hidden.contains(i)) {'fileid': i, 'shield': 1} else _row(i),
+      ];
+      final pages = <int>[];
+      f.respond = (uri, body) {
+        if (uri.path != _files) return null;
+        final int page = body['page'];
+        pages.add(page);
+        return kg.ok({
+          'info': raw.skip((page - 1) * 100).take(100).toList(),
+          'count': n,
+        });
+      };
+      final catalog = Catalog(
+        gateway: f.gateway,
+        cache: DiskCache(directory: () async => f.dir),
+      );
+      addTearDown(catalog.cache.settle);
+      final batches = await catalog.playlistTrackPages(list(42).cacheKey).toList();
+      expect(batches.first, hasLength(100));
+      final expected = [
+        for (var start = 0; start < n; start += 100)
+          ...raw.skip(start).take(100).toList().reversed
+              .where((r) => r['shield'] == null)
+              .map((r) => r['name']),
+      ];
+      expect(batches.expand((page) => page).map((track) => track.title), expected);
+      expect(pages, n == 101 ? [1, 2] : [1, 2, 2, 3, 3]);
+    });
+  }
+
+  test('custom offsets and heart file IDs survive skipped rows', () async {
+    f.rows.addAll([kg.playlist(2, special: 2), kg.playlist(42)]);
+    final raw = [
+      _row(1), {'fileid': 2, 'shield': 1}, _row(3), _row(4), _row(5),
+    ];
+    final deletes = <kg.Json>[];
+    f.respond = (uri, body) {
+      if (uri.path == _files) {
+        final int page = body['page'];
+        return kg.ok({'info': raw.skip((page - 1) * 3).take(3).toList()});
+      }
+      if (uri.path == '/v4/delete_songs') {
+        deletes.add(body);
+        return kg.ok({});
+      }
+      return null;
+    };
+    final page = await f.gateway.playlistSongs(list(42), limit: 3, offset: 1);
+    expect(page.items.map((s) => s.id.value), [1, 5, 4].map(_hash));
+    final liked = await f.gateway.favorites(limit: 3);
+    expect(liked.items.map((s) => s.id.value), [3, 1, 5].map(_hash));
+    final tail = await f.gateway.favorites(limit: 3, offset: 3);
+    expect(tail.items.single.id.value, _hash(4));
+    await f.gateway.setFavorite(song(5), false);
+    expect(deletes.single['data'][0]['fileid'], 5);
+  });
+
+  test('failed continuation cannot become a successful short page', () async {
+    f.rows.add(kg.playlist(42));
+    f.respond = (uri, body) {
+      if (uri.path != _files) return null;
+      if (body['page'] != 1) return {'status': 503, 'body': 'offline'};
+      return kg.ok({'info': [_row(1), {'fileid': 2, 'shield': 1}]});
+    };
+    await expectLater(f.gateway.playlistSongs(list(42), limit: 2), rejected);
+  });
+
   final system = [kg.playlist(1, special: 1), kg.playlist(2, special: 2)];
 
   test('rechecks system-only data once even after a write', () async {

@@ -2,6 +2,7 @@ local models = require("kgm.models")
 local transport = require("kgm.transport")
 local auth = require("kgm.session")
 local covers = require("kgm.playlist_covers")
+local trackPages = require("kgm.track_pages")
 
 local playlists = {}
 local pageSize = 100
@@ -210,6 +211,7 @@ local function write(session, path, body)
     body = body
   })
   snapshot = nil
+  trackPages.clear()
   if transport.getSession() ~= session then return nil, 409 end
   if not auth.success(res) then
     local code = auth.errorCode(res, http)
@@ -304,6 +306,7 @@ function playlists.clear()
   snapshot, justCreated, createdHistory = nil, nil, nil
   favoriteSession, favoriteUser, favoriteList, favoriteIds = nil, nil, nil, nil
   models.clearSongMetadata()
+  trackPages.clear()
   covers.clear()
 end
 
@@ -323,48 +326,46 @@ local function favoriteListId(session)
   return "2"
 end
 
-function playlists.privateSongs(id, page, limit)
-  local rows, code = readSongs(id, page, limit)
-  local s = transport.getSession()
-  local known = snapshot and snapshot.session == s and snapshot.byId[id]
-  if not rows then
-    if known then return failure(code) end
-    return nil
-  end
-  if #rows == 0 and not known then return nil end
-  if known and page == 1 and limit == pageSize then
-    covers.observe(snapshot, id, rows)
-  end
-  local songs = {}
-  for _, item in ipairs(rows) do
+-- 先按酷狗原始页倒序，再按可见曲目数切片。占位项不消耗宿主的 offset。
+local function songPage(session, id, args, ids)
+  local size = math.max(1, math.floor(tonumber(args.limit) or pageSize))
+  local lists = snapshot and snapshot.session == session and snapshot.userId == session.userId and snapshot
+  local known = ids or (lists and lists.byId[id]) or recentCreation(session, id)
+  local fallback = false
+  local key = (ids and "favorites:" or "private:") .. id
+  local songs = trackPages.read(key, args, size, function(first, limit)
+    local page = math.floor(first / limit) + 1
+    local rows, code = readSongs(id, page, limit)
+    if not known and first == 0 and (not rows or #rows == 0) then fallback = true end
+    if not rows then return nil, nil, code end
+    if lists and not ids and page == 1 and limit == pageSize then
+      covers.observe(lists, id, rows)
+    end
+    return models.reverseList(rows)
+  end, function(item)
     local song = models.song(item)
-    if song then table.insert(songs, song) end
-  end
-  return models.reverseList(songs)
+    if song and ids then
+      song.starred = true
+      if item.fileid then ids[string.lower(song.id)] = item.fileid end
+    end
+    return song, item.fileid ~= nil
+  end)
+  if fallback then return nil end
+  return songs
+end
+
+function playlists.privateSongs(id, args)
+  return songPage(transport.getSession(), id, args)
 end
 
 function playlists.favorites(args)
   local session = signedIn()
   if not session then return failure(401) end
-  local limit = math.max(1, tonumber(args.limit) or 100)
-  local page = math.floor((tonumber(args.offset) or 0) / limit) + 1
   local id, err = favoriteListId(session)
   -- 2 已由默认收藏等其他歌单占用时，不能误读为红心，也不能使整个音乐库刷新失败。
   if not id and not err then return {} end
   if not id then return failure(err) end
-  local rows, code = readSongs(id, page, limit)
-  if not rows then return failure(code) end
-  local ids = favoriteMap(session, id)
-  local songs = {}
-  for _, item in ipairs(rows) do
-    local song = models.song(item)
-    if song then
-      song.starred = true
-      if item.fileid then ids[string.lower(song.id)] = item.fileid end
-      table.insert(songs, song)
-    end
-  end
-  return models.reverseList(songs)
+  return songPage(session, id, args, favoriteMap(session, id))
 end
 
 local function added(rows, pending, ids)
@@ -497,6 +498,7 @@ function playlists.setFavorite(args)
   })
   if not auth.success(res) then return failure(502) end
   ids[hash] = nil
+  trackPages.clear()
   return true
 end
 

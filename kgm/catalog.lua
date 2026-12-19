@@ -595,7 +595,7 @@ function catalog.playlistSongs(args)
   if not gid and session and session.userId and session.userId ~= "0" and session.token and session.token ~= "" then
     local listIdNum = tonumber(specialId)
     if listIdNum and listIdNum > 0 then
-      local private = playlists.privateSongs(specialId, page, limit)
+        local private = playlists.privateSongs(specialId, args)
       if private then return private end
     end
   end
