@@ -1,7 +1,7 @@
 # 🎵 Lazer Kugou Music Plugin (酷狗音乐插件)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Version: 0.3.2](https://img.shields.io/badge/Version-0.3.2-brightgreen.svg?style=flat-square)](manifest.json)
+[![Version: 0.3.3](https://img.shields.io/badge/Version-0.3.3-brightgreen.svg?style=flat-square)](manifest.json)
 [![Lazer 2.1.300](https://img.shields.io/badge/Lazer-2.1.300-orange.svg?style=flat-square)](https://github.com/Sunrise-codes/Lazer/tree/v2.1.300)
 
 [Lazer](https://github.com/Sunrise-codes/Lazer) 跨平台音乐播放器的第三方酷狗音乐 Lua Gateway 插件。
@@ -19,6 +19,7 @@
   - **个性化推荐**：支持每日推荐歌曲（`homeFeed`）、发现歌单广场与排行榜。
   - 支持同步「我喜欢」、收藏的专辑和订阅歌单。可在「酷狗收藏」插件页搜索并收藏专辑和公开歌单。
   - 支持创建公开或私密的酷狗歌单，也可以直接把歌曲加入自建歌单。加歌后或刷新音乐库时，插件会尝试用首曲的专辑图补上歌单封面。
+  - 加歌后打开歌单时，若酷狗返回的曲目仍未同步，插件会短暂复查。自建歌单和「我喜欢」遇到不可用曲目时会继续读取后面的歌曲。
 - 插件以 Lua 实现，无需安装额外的原生动态库。
 
 ---
