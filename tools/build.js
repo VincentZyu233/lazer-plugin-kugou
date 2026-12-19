@@ -42,13 +42,19 @@ if (!idRegex.test(manifest.id)) {
   fail(`manifest.id '${manifest.id}' 不符合规范，需匹配正则 ${idRegex}`);
 }
 
+if (manifest.entry !== 'main.lua') {
+  fail('酷狗插件入口应为根目录下的 main.lua');
+}
 const entryPath = path.join(ROOT_DIR, manifest.entry);
 if (!fs.existsSync(entryPath)) {
   fail(`入口文件未找到: ${manifest.entry}`);
 }
 
-// 2. 收集需要打包的文件列表（保持相对路径）
-const filesToPack = [];
+// 2. 只发布清单、入口和运行时模块，避免打入文档、测试或本地文件。
+const filesToPack = [
+  { fullPath: MANIFEST_PATH, relPath: 'manifest.json' },
+  { fullPath: entryPath, relPath: manifest.entry },
+];
 
 function collectFiles(dir, base = '') {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -57,18 +63,15 @@ function collectFiles(dir, base = '') {
     const relPath = path.posix.join(base, entry.name);
 
     if (entry.isDirectory()) {
-      if (entry.name !== 'tools' && entry.name !== 'dist' && entry.name !== '.git' && entry.name !== '.github' && entry.name !== '.venv' && entry.name !== 'test') {
-        collectFiles(fullPath, relPath);
-      }
-    } else {
-      if (entry.name === 'manifest.json' || entry.name === 'main.lua' || entry.name === 'README.md' || base.startsWith('kgm')) {
-        filesToPack.push({ fullPath, relPath });
-      }
+      collectFiles(fullPath, relPath);
+    } else if (entry.isFile() && entry.name.endsWith('.lua')) {
+      filesToPack.push({ fullPath, relPath });
     }
   }
 }
 
-collectFiles(ROOT_DIR);
+collectFiles(path.join(ROOT_DIR, 'kgm'), 'kgm');
+filesToPack.sort((a, b) => a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0);
 log(`共收集到 ${filesToPack.length} 个待打包文件:`);
 filesToPack.forEach(f => console.log(`  - ${f.relPath}`));
 
@@ -79,7 +82,8 @@ function createZip(files) {
   let offset = 0;
 
   for (const file of files) {
-    const data = fs.readFileSync(file.fullPath);
+    // Git 在 Windows 上可能检出 CRLF，统一文本换行以便核对市场 SHA-256。
+    const data = Buffer.from(fs.readFileSync(file.fullPath, 'utf8').replace(/\r\n/g, '\n'));
     const nameBuf = Buffer.from(file.relPath, 'utf8');
     const crc = crc32(data);
     const compressed = zlib.deflateRawSync(data);

@@ -1,10 +1,10 @@
 # 🎵 Lazer Kugou Music Plugin (酷狗音乐插件)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Version: 0.2.1](https://img.shields.io/badge/Version-0.2.1-brightgreen.svg?style=flat-square)](manifest.json)
-[![Lazer: 2.0.210+](https://img.shields.io/badge/Lazer-2.0.210+-orange.svg?style=flat-square)](https://github.com/chuxuehaocai/Lazer)
+[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-brightgreen.svg?style=flat-square)](manifest.json)
+[![Lazer 2.1.300](https://img.shields.io/badge/Lazer-2.1.300-orange.svg?style=flat-square)](https://github.com/Sunrise-codes/Lazer/tree/v2.1.300)
 
-专为 [Lazer](https://github.com/chuxuehaocai/Lazer) 现代跨平台音乐播放器打造的**酷狗音乐（KuGou Music）官方/第三方 Lua Gateway 扩展插件**。
+[Lazer](https://github.com/Sunrise-codes/Lazer) 跨平台音乐播放器的第三方酷狗音乐 Lua Gateway 插件。
 
 ---
 
@@ -18,7 +18,8 @@
   - **双重登录**：支持酷狗音乐手机 App **Web 扫码登录**与**手机短信验证码登录**。
   - **个性化推荐**：支持每日推荐歌曲（`homeFeed`）、发现歌单广场与排行榜。
   - **收藏同步**：支持同步云端红心收藏列表。
-- **轻量独立**：纯 Lua 实现，无额外原生动态库依赖，打包体积仅 30 KB。
+  - 支持创建公开或私密的酷狗歌单，也可以直接把歌曲加入自建歌单。
+- 插件以 Lua 实现，无需安装额外的原生动态库。
 
 ---
 
@@ -55,8 +56,14 @@
 播放器底栏爱心一键点亮与取消，双向秒级无感同步酷狗云端“我喜欢”歌单。
 ![红心收藏与我喜欢的音乐](docs/images/preview/like.png)
 
-### ☁️ 7. 云端自建歌单同步 (User Created Playlists)
-手机端酷狗 App 自建歌单无缝同步，纯净挂载于左侧资料库与“我的音乐”。
+### ☁️ 7. 酷狗云端歌单
+
+登录酷狗后，在 Lazer 切换到酷狗音乐，选择「新建歌单 → 单平台歌单」，填写歌单名并选择「公开·所有人可见」或「仅自己可见」。在酷狗歌曲的菜单里选择「添加到歌单」，可以选已有自建歌单，也可以新建后直接添加。两种操作都会写入当前酷狗账号。
+
+默认收藏置顶，普通自建歌单按新建在前显示，订阅歌单保留原有顺序。手动调整过音乐库顺序时，Lazer 会使用保存的顺序。
+
+联网失败或登录失效时，Lazer 有同一账号的可用缓存就会保留上次同步的歌单。若歌单没有更新，先恢复联网并刷新资料库，仍提示登录失效时再重新登录。更新插件后若出现网络授权提示，请按需授权。
+
 ![自建歌单联动](docs/images/preview/self.create.songlist.png)
 
 ---
@@ -70,7 +77,7 @@ Lazer 播放器主页顶部设置了 4 个快捷推荐卡片，中下方设置�
 | **今日限定好歌** | 顶部快捷 #1 | `onDaily` / `homeFeed.daily` | `POST /everyday_song_recommend` ([`RawDiscoveryApi.cs` L108](https://github.com/Linsxyx/KugouMusic.NET/blob/master/src/Libraries/KuGou.Net/Protocol/Raw/RawDiscoveryApi.cs#L108)) |
 | **私人漫游** | 顶部 #2 / 电台 #1 | `onFm` / `radio.personal` | `POST /v1/rcmd_list` ([`RawFmApi.cs` L13](https://github.com/Linsxyx/KugouMusic.NET/blob/master/src/Libraries/KuGou.Net/Protocol/Raw/RawFmApi.cs#L13)) |
 | **心动模式** | 顶部 #3 / 电台 #3 | `onHeart` / `radio.heart` | `POST /everyday_style_recommend` ([`RawDiscoveryApi.cs` L131](https://github.com/Linsxyx/KugouMusic.NET/blob/master/src/Libraries/KuGou.Net/Protocol/Raw/RawDiscoveryApi.cs#L131)) |
-| **反复聆听** | 顶部快捷 #4 | `onReplay` / `playQueue.recent` | *客户端本地回放队列* ([`home_pages.dart` L180](https://github.com/chuxuehaocai/Lazer/blob/main/lib/ui/home_pages.dart#L180)) |
+| **反复聆听** | 顶部快捷 #4 | `onReplay` / `playQueue.recent` | *客户端本地回放队列* ([`home_pages.dart` L269](https://github.com/Sunrise-codes/Lazer/blob/v2.1.300/lib/ui/home_pages.dart#L269)) |
 | **红心随机** | 电台专栏 #2 | `onLiked` / `collections.liked` | `POST /v4/get_list_all_file` ([`RawPlaylistApi.cs` L122](https://github.com/Linsxyx/KugouMusic.NET/blob/master/src/Libraries/KuGou.Net/Protocol/Raw/RawPlaylistApi.cs#L122)) |
 | **歌手电台** | 电台专栏 #4 | `onArtist` / `radio.artist` | `POST /kmr/v1/audio_group/author` ([`RawArtistApi.cs` L179](https://github.com/Linsxyx/KugouMusic.NET/blob/master/src/Libraries/KuGou.Net/Protocol/Raw/RawArtistApi.cs#L179)) |
 
@@ -106,7 +113,7 @@ Lazer 播放器主页顶部设置了 4 个快捷推荐卡片，中下方设置�
 酷狗音乐插件现已正式收录于 Lazer 官方插件市场：
 1. 打开 **Lazer** 播放器，进入 **设置 -> 插件管理 -> 插件市场**。
 2. 在市场中找到或搜索 **“酷狗音乐”** (`lazer.kugou`)。
-3. 点击 **安装** 即可完成自动下载与激活，支持后续版本无感自动热更新！
+3. 点击 **安装** 或 **更新**，按提示启用插件并允许访问酷狗音乐。
 4. 在播放器音源切换列表选择 **酷狗音乐** 即可尽情聆听。
 
 ### 📥 方法二：通过 ZIP 本地导入
@@ -131,7 +138,7 @@ node tools/build.js
 
 ## 💖 鸣谢与致敬
 
-- [chuxuehaocai/Lazer](https://github.com/chuxuehaocai/Lazer) - 优雅而纯粹的手工打造跨平台音乐播放器（AGPL-3.0），为本项目提供了核心扩展宿主与运行时环境。
+- [Sunrise-codes/Lazer](https://github.com/Sunrise-codes/Lazer) 为插件提供宿主、网关和 Lua 运行时。
 - [Linsxyx/KugouMusic.NET](https://github.com/Linsxyx/KugouMusic.NET) - 极其规范、完善的开源酷狗音乐客户端（MIT），其协议逆向实现为本项目提供了坚实的基础支撑。
 
 ---

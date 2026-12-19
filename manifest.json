@@ -1,8 +1,8 @@
 {
   "id": "lazer.kugou",
   "name": "酷狗音乐",
-  "version": "0.2.2",
-  "description": "专为 Lazer 打造的酷狗音乐 Lua Gateway 插件，支持扫码与短信双轨登录、歌单广场与个性化电台、高品质音频流、KRC 逐字动感歌词与双语翻译、歌曲评论区及云端收藏同步。",
+  "version": "0.3.0",
+  "description": "酷狗音乐 Lua Gateway 插件，支持扫码和短信登录、创建云端歌单、向自建歌单加歌、同步红心收藏、个性化电台、高品质播放、KRC 逐字歌词、双语翻译与歌曲评论。",
   "author": "VincentZyu",
   "entry": "main.lua",
   "apiVersion": 1,
