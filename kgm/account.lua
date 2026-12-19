@@ -1,6 +1,7 @@
 local config = require("kgm.config")
 local transport = require("kgm.transport")
 local crypto = require("kgm.crypto")
+local auth = require("kgm.session")
 
 local account = {}
 
@@ -11,27 +12,9 @@ function account.session()
   local s = transport.getSession()
   if s and s.userId and s.userId ~= "0" and s.token and s.token ~= "" then
     -- 尝试从酷狗云端拉取最新的用户资料进行静默刷新
-    local res, err = transport.request({
-      method = "POST",
-      path = "/v7/get_all_list",
-      params = {
-        plat = "1",
-        userid = s.userId,
-        token = s.token
-      },
-      body = {
-        userid = s.userId,
-        token = s.token,
-        total_ver = 979,
-        type = 2,
-        page = 1,
-        pagesize = 1
-      },
-      router = "cloudlist.service.kugou.com"
-    })
-
-    if res and res.status == 1 and res.data and res.data.info and #res.data.info > 0 then
-      local firstItem = res.data.info[1]
+    local data = auth.read("/v7/get_all_list", { total_ver = 979, type = 2, page = 1, pagesize = 1 })
+    if data and #data.info > 0 and tonumber(data.info[1].type) == 0 then
+      local firstItem = data.info[1]
       local freshPic = firstItem.create_user_pic
       local freshNick = firstItem.list_create_username
       local updated = false
@@ -68,6 +51,8 @@ function account.session()
 end
 
 function account.logout()
+  qrUrls = {}
+  auth.clear()
   transport.clearSession()
   return true
 end
@@ -77,6 +62,7 @@ function account.qrKey()
   local res, err = transport.request({
     host = config.loginHost,
     path = "/v2/qrcode",
+    noAuthToken = true,
     params = {
       appid = "1001",
       clientver = "11040",
@@ -116,6 +102,7 @@ function account.qrCheck(args)
   local res, err = transport.request({
     host = config.loginHost,
     path = "/v2/get_userinfo_qrcode",
+    noAuthToken = true,
     params = {
       plat = "4",
       appid = "3116",
@@ -127,17 +114,13 @@ function account.qrCheck(args)
 
   if not res then return 801 end
 
-  if res.status == 1 and res.data then
+  if auth.success(res) and type(res.data) == "table" then
     local qrStatus = tonumber(res.data.status)
-    -- 状态为 4，或者已有 token 即代表登录成功
-    if qrStatus == 4 or (res.data.token and res.data.token ~= "") then
-      local s = transport.getSession()
-      s.userId = tostring(res.data.userid or res.data.id or "0")
-      s.token = tostring(res.data.token or "")
-      s.userName = tostring(res.data.nickname or res.data.username or ("酷狗用户" .. s.userId))
-      s.avatar = tostring(res.data.pic or "")
-      s.vipType = tonumber(res.data.vip_type or 0)
-      transport.setSession(s)
+    if qrStatus == 4 or (qrStatus == nil and res.data.token and res.data.token ~= "") then
+      local data = auth.loginData(res)
+      if not data then return 800 end
+      auth.adopt(data, true)
+      qrUrls[key] = nil
       return 803
     elseif qrStatus == 2 then
       -- 手机已扫码，等待确认
@@ -197,7 +180,6 @@ function account.loginCaptcha(args)
     return nil
   end
 
-  transport.debugLog("loginCaptcha start for " .. crypto.mask_mobile(phone))
   local session = transport.getSession()
   local timeMs = host.now()
 
@@ -241,38 +223,13 @@ function account.loginCaptcha(args)
     return nil
   end
 
-  if res.status ~= 1 then
-    transport.debugLog("loginCaptcha failed resp: " .. host.json_encode(res))
-    transport.debugLog("loginCaptcha bodyJson: " .. tostring(bodyJson))
+  local data = auth.loginData(res, tempKey)
+  if not data then
+    transport.debugLog("loginCaptcha failed code=" .. tostring(tonumber(res.error_code or res.errcode) or 0))
     return nil
   end
-
-  -- 6. 解密返回的 secu_params 密文
-  if res.status == 1 and res.data then
-    if res.data.secu_params and res.data.secu_params ~= "" then
-      local okDec, decStr = pcall(crypto.aes_decrypt_dynamic, res.data.secu_params, tempKey)
-      if okDec and decStr and decStr ~= "" then
-        local okJson, decJson = pcall(function() return host.json_decode(decStr) end)
-        if okJson and type(decJson) == "table" then
-          for k, v in pairs(decJson) do
-            res.data[k] = v
-          end
-        end
-      end
-    end
-
-    local s = transport.getSession()
-    s.userId = tostring(res.data.userid or res.data.id or "0")
-    s.token = tostring(res.data.token or "")
-    s.userName = tostring(res.data.nickname or res.data.username or ("酷狗用户" .. s.userId))
-    s.avatar = tostring(res.data.pic or "")
-    s.vipType = tonumber(res.data.vip_type or 0)
-    transport.setSession(s)
-    transport.debugLog("loginCaptcha SUCCESS: user=" .. s.userName .. " id=" .. s.userId)
-    return account.session()
-  end
-
-  return nil
+  auth.adopt(data, false)
+  return account.session()
 end
 
 return account

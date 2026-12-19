@@ -4,6 +4,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:crypto/crypto.dart';
+import 'package:lazer_nextgen/cache/disk_cache.dart';
+import 'package:lazer_nextgen/data/catalog.dart';
 import 'package:lazer_nextgen/gateway/gateway.dart';
 import 'package:lazer_nextgen/plugins/lua_plugin_runtime.dart';
 import 'package:lazer_nextgen/plugins/plugin_manifest.dart';
@@ -28,6 +31,10 @@ class Fixture {
   late LuaMusicGateway gateway;
   late LuaPluginRuntime runtime;
   late PluginManifest manifest;
+
+  Json get storage =>
+      jsonDecode(File('${dir.path}/storage.json').readAsStringSync());
+  Json get session => jsonDecode(storage['kg_session']);
 
   Future<Json> http(Json request) async {
     final url = Uri.parse(request['url']);
@@ -57,7 +64,6 @@ class Fixture {
   }
 
   Future<void> start() async {
-    final root = Platform.environment['KUGOU_PLUGIN']!;
     dir = await Directory.systemTemp.createTemp('kg-fixture-');
     addTearDown(() async {
       await dir.delete(recursive: true);
@@ -71,6 +77,11 @@ class Fixture {
         }),
       }),
     );
+    await openRuntime();
+  }
+
+  Future<void> openRuntime() async {
+    final root = Platform.environment['KUGOU_PLUGIN']!;
     manifest = PluginManifest.decode(
       File('$root/manifest.json').readAsStringSync(),
     );
@@ -86,7 +97,7 @@ class Fixture {
             'kgm/${f.uri.pathSegments.last}': f.readAsStringSync(),
       },
     );
-    addTearDown(runtime.close);
+    addTearDown(runtime.shutdown);
     await runtime.start();
     final describe = await runtime.invoke('describe', {});
     final declared = (describe as Map)['providers'][0]['capabilities'] as List;
@@ -363,6 +374,293 @@ void main() {
       await f.gateway.addToPlaylist(list('10'), [song()]);
       expect(writes.single['data'][0]['name'], 'Sky');
       expect(writes.single['data'][0]['album_id'], 33);
+    },
+  );
+
+  test(
+    '401 renews once, saves the new token and t1, and rebuilds both query and body',
+    () async {
+      final tokens = <String?>[];
+      f.rows.add(playlist(8));
+      f.respond = (uri, body) {
+        if (uri.path == '/v5/login_by_token') {
+          return ok({'userid': 7, 'token': 'rotated', 't1': 'next'});
+        }
+        tokens.addAll([uri.queryParameters['token'], body['token']]);
+        if (tokens.length == 2) {
+          return {'status': 401, 'body': 'request rejected'};
+        }
+        return null;
+      };
+      expect((await f.gateway.playlists()).items.single.id.value, '8');
+      expect(f.requests, [
+        '/v7/get_all_list',
+        '/v5/login_by_token',
+        '/v7/get_all_list',
+      ]);
+      expect(tokens, ['fixture-token', 'fixture-token', 'rotated', 'rotated']);
+      expect(f.session['token'], 'rotated');
+      expect(f.session['t1'], 'next');
+      expect(
+        f.storage['debug_logs'].toString(),
+        isNot(contains('fixture-token')),
+      );
+    },
+  );
+
+  test(
+    'QR initializes plugin identity before refresh, SMS retains its own t1',
+    () async {
+      final submitted = <Json>[];
+      f.respond = (uri, body) {
+        switch (uri.path) {
+          case '/v2/get_userinfo_qrcode':
+            return ok({'status': 4, 'userid': 7, 'token': 'qr-token'});
+          case '/risk/v2/r_register_dev':
+            return ok({'dfid': 'fixture-device'});
+          case '/v5/login_by_token':
+            submitted.add(body);
+            return ok({'userid': '7', 'token': 'renewed', 't1': 'new-t1'});
+          case '/v7/login_by_verifycode':
+            return ok({'userid': 7, 'token': 'sms-token', 't1': 'sms-t1'});
+        }
+        return null;
+      };
+      expect(await f.gateway.qrCheck('fixture'), 803);
+      expect(f.requests, [
+        '/v2/get_userinfo_qrcode',
+        '/risk/v2/r_register_dev',
+        '/v5/login_by_token',
+      ]);
+      expect(f.session['token'], 'renewed');
+      expect(f.session['dfid'], 'fixture-device');
+      expect(
+        f.session['mid'],
+        BigInt.parse(
+          md5.convert(utf8.encode('fixture-device')).toString(),
+          radix: 16,
+        ).toString(),
+      );
+      expect(submitted.single['pk'], hasLength(256));
+      expect(submitted.single['t1'], isNotEmpty);
+      expect(submitted.single['p3'], isNotEmpty);
+      expect(
+        await f.gateway.loginWithCaptcha('13000000000', '123456'),
+        isNotNull,
+      );
+      expect(f.session['t1'], 'sms-t1');
+    },
+  );
+
+  test(
+    'QR keeps initial token if registration and refresh are unavailable',
+    () async {
+      f.respond = (uri, body) {
+        if (uri.path.endsWith('qrcode')) {
+          return ok({'status': 4, 'userid': '7', 'token': 'initial'});
+        }
+        return {'status': 503, 'body': 'offline'};
+      };
+      expect(await f.gateway.qrCheck('fixture'), 803);
+      expect(f.session['token'], 'initial');
+      expect(await f.gateway.checkSession(), isNotNull);
+      await expectLater(f.gateway.playlists(), rejected);
+      expect(f.storage['debug_logs'].toString(), isNot(contains('initial')));
+    },
+  );
+
+  test(
+    'rejects a different account during refresh, no retry loop or forced logout',
+    () async {
+      f.respond = (uri, body) => uri.path.endsWith('login_by_token')
+          ? ok({'userid': 77, 'token': 'different'})
+          : {'status': 0, 'error_code': 10001, 'error_msg': 'token已过期'};
+      await expectLater(f.gateway.playlists(), rejected);
+      await expectLater(f.gateway.favorites(), rejected);
+      expect(
+        f.requests.where((p) => p.endsWith('login_by_token')),
+        hasLength(1),
+      );
+      expect(f.session['userId'], '7');
+      expect(f.session['token'], 'fixture-token');
+    },
+  );
+
+  test(
+    'never replaces a valid Lazer snapshot with an error or partial page',
+    () async {
+      f.rows.add(playlist(9));
+      await f.gateway.checkSession();
+      final cache = DiskCache(directory: () async => f.dir);
+      final catalog = Catalog(gateway: f.gateway, cache: cache);
+      Future<List<String>> sync() async {
+        await catalog.invalidateCollections(7);
+        return (await catalog.platformCollections(
+          f.gateway,
+        )).created.map((v) => v.name).toList();
+      }
+
+      expect(await sync(), ['List 9']);
+      for (final bad in [
+        {'status': 0, 'error_code': 30227},
+        {'status': 503, 'body': 'unavailable'},
+        {'status': 200, 'body': 'bad-json'},
+        {
+          'status': 1,
+          'error_code': 0,
+          'errcode': 30227,
+          'data': {'info': []},
+        },
+        ok({}),
+        ok({
+          'info': {'unexpected': true},
+        }),
+        ok({
+          'info': [playlist(10)],
+          'list_count': 2,
+        }),
+        ok({'info': [], 'list_count': 42}),
+        ok({'userid': 88, 'info': []}),
+      ]) {
+        f.respond = (u, b) => bad;
+        expect(await sync(), ['List 9']);
+      }
+      f.respond = (u, b) => throw const SocketException('test offline');
+      expect(await sync(), ['List 9']);
+      f.rows.clear();
+      f.respond = (u, b) => u.path == '/v4/get_list_all_file'
+          ? {'status': 503, 'body': ''}
+          : null;
+      expect(await sync(), ['List 9']);
+      f.respond = null;
+      expect(await sync(), isEmpty);
+      expect(f.requests, isNot(contains('/v5/login_by_token')));
+    },
+  );
+
+  test(
+    'a 401 write is never replayed, and an empty private playlist stays empty',
+    () async {
+      f.rows.add(playlist(8));
+      final created = (await f.gateway.playlists()).items.single;
+      expect((await f.gateway.playlistSongs(created.id)).items, isEmpty);
+      expect(f.requests.last, '/v4/get_list_all_file');
+      f.respond = (uri, body) => uri.path.endsWith('add_song')
+          ? {'status': 401, 'body': 'unauthorized'}
+          : null;
+      await expectLater(
+        f.gateway.addToPlaylist(created.id, [song()]),
+        rejected,
+      );
+      expect(f.requests.where((p) => p.endsWith('add_song')), hasLength(1));
+      expect(f.requests, isNot(contains('/v5/login_by_token')));
+    },
+  );
+
+  test(
+    'an expired session can only retry a read once even when the new token is rejected',
+    () async {
+      f.respond = (uri, body) => uri.path.endsWith('login_by_token')
+          ? ok({'userid': 7, 'token': 'replacement'})
+          : {'status': 401, 'body': 'not authorized'};
+      await expectLater(f.gateway.playlists(), rejected);
+      expect(f.requests, [
+        '/v7/get_all_list',
+        '/v5/login_by_token',
+        '/v7/get_all_list',
+      ]);
+      await f.gateway.logout();
+      expect(await f.gateway.checkSession(), isNull);
+      await expectLater(f.gateway.playlists(offset: 100), rejected);
+      expect(f.requests, hasLength(3));
+    },
+  );
+
+  test(
+    'a failed follow-up page cannot become a successful partial result',
+    () async {
+      f.rows.addAll([for (int i = 3; i <= 104; i++) playlist(i)]);
+      f.respond = (uri, body) =>
+          body['page'] == 2 ? {'status': 503, 'body': 'unavailable'} : null;
+      await expectLater(f.gateway.playlists(), rejected);
+      f.respond = null;
+      expect(
+        (await f.gateway.playlists(limit: 100)).items.first.name,
+        'List 104',
+      );
+      expect(
+        (await f.gateway.playlists(limit: 100, offset: 100)).items,
+        hasLength(2),
+      );
+    },
+  );
+
+  test(
+    'a refreshed session survives a VM restart and a subsequent outage',
+    () async {
+      f.rows.add(playlist(9));
+      f.respond = (uri, body) {
+        if (uri.path.endsWith('login_by_token')) {
+          return ok({'userid': '7', 'token': 'new-token', 't1': 'stored'});
+        }
+        if (body['token'] == 'fixture-token') {
+          return {'status': 0, 'error_msg': '登录已过期'};
+        }
+        return null;
+      };
+      expect((await f.gateway.playlists()).items.single.name, 'List 9');
+      await f.runtime.shutdown();
+      await f.openRuntime();
+      final tokens = <String?>[];
+      f.respond = (uri, body) {
+        tokens.add(body['token']);
+        return {'status': 503, 'body': 'offline'};
+      };
+      expect((await f.gateway.checkSession())?.id.value, '7');
+      await expectLater(f.gateway.playlists(), rejected);
+      expect(tokens, ['new-token', 'new-token']);
+      expect(f.session['t1'], 'stored');
+      f.respond = null;
+      expect((await f.gateway.playlists()).items.single.name, 'List 9');
+    },
+  );
+
+  test(
+    'switching accounts invalidates pending lists and favorite file IDs',
+    () async {
+      var uid = 7;
+      f.respond = (uri, body) {
+        switch (uri.path) {
+          case '/v7/get_all_list':
+            return ok({'userid': uid, 'info': []});
+          case '/v4/get_list_all_file':
+            return ok({
+              'info': [
+                if (uid == 7) {'hash': hash, 'fileid': 1, 'name': 'Song'},
+              ],
+            });
+          case '/cloudlist.service/v5/add_list':
+            return ok({'listid': 55});
+          case '/v7/login_by_verifycode':
+            uid = 8;
+            return ok({'userid': uid, 'token': 'second'});
+        }
+        return null;
+      };
+      await f.gateway.favorites();
+      final saved = await f.gateway.createPlaylist('A');
+      expect(
+        (await f.gateway.loginWithCaptcha('13000000000', '123456'))?.id.value,
+        '8',
+      );
+      await expectLater(f.gateway.addToPlaylist(saved.id, [song()]), rejected);
+      await expectLater(f.gateway.setFavorite(song(), false), rejected);
+      expect(
+        f.requests.where(
+          (p) => p.endsWith('/add_song') || p.endsWith('/delete_songs'),
+        ),
+        isEmpty,
+      );
     },
   );
 }

@@ -289,7 +289,7 @@ function catalog.lyrics(args)
     return {}
   end
 
-  transport.debugLog("catalog.lyrics candidate found: id=" .. tostring(candidate.id) .. " accesskey=" .. tostring(candidate.accesskey))
+  transport.debugLog("catalog.lyrics candidate found")
 
   -- 2. 下载标准 LRC 格式歌词
   -- 注：酷狗返回 Base64 编码的标准 LRC 纯文本。在 Dart VM (lua_dardo_plus) 环境下，
@@ -577,37 +577,8 @@ function catalog.playlistSongs(args)
   if session and session.userId and session.userId ~= "0" and session.token and session.token ~= "" then
     local listIdNum = tonumber(specialId)
     if listIdNum and listIdNum > 0 then
-      local res, err = transport.request({
-        method = "POST",
-        path = "/v4/get_list_all_file",
-        router = "cloudlist.service.kugou.com",
-        body = {
-          listid = listIdNum,
-          userid = tostring(session.userId),
-          token = session.token,
-          type = 0,
-          page = page,
-          pagesize = limit,
-          area_code = 1,
-          allplatform = 1,
-          show_cover = 1,
-          show_relate_goods = 0
-        }
-      })
-
-      local info = res and res.data and res.data.info
-      if info and type(info) == "table" and #info > 0 then
-        for _, item in ipairs(info) do
-          local okSong, s = pcall(models.song, item)
-          if okSong and s and s.id and s.id ~= "" then
-            table.insert(songs, s)
-          end
-        end
-        -- 酷狗云端接口默认按添加时间正序返回，反转为最新添加在前以对齐官方客户端
-        models.reverseList(songs)
-        transport.debugLog("catalog.playlistSongs hit private list songs=" .. tostring(#songs))
-        return songs
-      end
+      local private = playlists.privateSongs(specialId, page, limit)
+      if private then return private end
     end
   end
 
@@ -666,14 +637,7 @@ end
 -- 作者信息内存缓存表 (支持按照名字和 ID 双向查询)
 local authorCache = {}
 
-local function debugLog(msg)
-  local logs = host.storage_get("debug_logs") or "[]"
-  local ok, arr = pcall(function() return host.json_decode(logs) end)
-  if not ok or type(arr) ~= "table" then arr = {} end
-  table.insert(arr, { time = host.now(), msg = tostring(msg) })
-  if #arr > 30 then table.remove(arr, 1) end
-  host.storage_set("debug_logs", host.json_encode(arr))
-end
+local debugLog = transport.debugLog
 
 local function isNumericId(val)
   if not val or val == "" then return false end
@@ -755,7 +719,7 @@ function catalog.artist(args)
 
     if res and res.status == 1 and res.data then
       detail = models.artist(res.data)
-      debugLog("catalog.artist detail coverUrl: " .. tostring(detail and detail.coverUrl))
+      debugLog("catalog.artist detail resolved")
     end
   end
 
@@ -771,7 +735,7 @@ function catalog.artist(args)
         else
           detail = fallback
         end
-        debugLog("catalog.artist used fallback coverUrl: " .. tostring(detail and detail.coverUrl))
+        debugLog("catalog.artist used fallback cover")
       end
     end
   end

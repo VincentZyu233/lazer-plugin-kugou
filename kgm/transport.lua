@@ -49,12 +49,12 @@ function transport.getSession()
 end
 
 function transport.setSession(data)
-  currentSession = data
   if data then
     host.storage_set("kg_session", host.json_encode(data))
   else
     host.storage_set("kg_session", "")
   end
+  currentSession = data
 end
 
 function transport.clearSession()
@@ -62,12 +62,26 @@ function transport.clearSession()
 end
 
 function transport.debugLog(msg)
-  local logs = host.storage_get("debug_logs") or "[]"
-  local ok, arr = pcall(function() return host.json_decode(logs) end)
-  if not ok or type(arr) ~= "table" then arr = {} end
-  table.insert(arr, { time = host.now(), msg = tostring(msg) })
-  if #arr > 50 then table.remove(arr, 1) end
-  host.storage_set("debug_logs", host.json_encode(arr))
+  -- 日志存储故障不能阻止歌单错误返回宿主。滚动时丢弃旧版的敏感日志。
+  pcall(function()
+    local logs = host.storage_get("debug_logs") or "[]"
+    local ok, arr = pcall(function() return host.json_decode(logs) end)
+    local safe = {}
+    if ok and type(arr) == "table" then
+      for i = math.max(1, #arr - 48), #arr do
+        local line = arr[i]
+        local value = type(line) == "table" and tostring(line.msg or "") or ""
+        if value ~= "" and not string.find(value, "://", 1, true)
+          and not string.find(value, "accesskey=", 1, true)
+          and not string.find(value, "loginCaptcha", 1, true)
+          and not string.find(value, "Invalid JSON payload:", 1, true) then
+          table.insert(safe, line)
+        end
+      end
+    end
+    table.insert(safe, { time = host.now(), msg = tostring(msg) })
+    host.storage_set("debug_logs", host.json_encode(safe))
+  end)
 end
 
 -- 组装 URL 查询字符串
@@ -170,18 +184,18 @@ function transport.request(options)
   end
 
   local okHttp, resp = pcall(function() return host.http(reqSpec) end)
-  if not okHttp or not resp or not resp.body or resp.status >= 500 then
-    local errDetail = "HTTP Error: " .. tostring(not okHttp and resp or (resp and resp.status)) .. ", url: " .. fullUrl
-    transport.debugLog(errDetail)
-    return nil, errDetail
+  -- 只记录路径和数值状态，异常文本、签名 URL 和响应体都可能携带凭证。
+  local status = okHttp and type(resp) == "table" and tonumber(resp.status) or nil
+  if not status or status < 200 or status >= 300 or not resp.body then
+    transport.debugLog(path .. " http=" .. tostring(status or 0))
+    return nil, (status and status >= 400) and status or 503
   end
+  if options.raw then return resp.body end
 
   local ok, parsed = pcall(function() return host.json_decode(resp.body) end)
-  if ok and type(parsed) == "table" then
-    return parsed
-  end
-
-  return nil, "Invalid JSON payload: " .. tostring(resp.body)
+  if ok and type(parsed) == "table" then return parsed end
+  transport.debugLog(path .. " invalid JSON")
+  return nil, 502
 end
 
 -- 评论和云端写入均可从 hash 查询专辑、歌名及 album_audio_id。

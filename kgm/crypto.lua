@@ -145,11 +145,18 @@ end
 function crypto.random_string(len)
   len = len or 16
   local chars = "abcdefghijklmnopqrstuvwxyz0123456789"
-  local charsLen = string.len(chars)
   local res = {}
-  for i = 1, len do
-    local idx = math.random(1, charsLen)
-    table.insert(res, string.sub(chars, idx, idx))
+  -- 会话密钥使用宿主的安全随机源，丢弃不能均分到 36 个字符的尾部取值。
+  while #res < len do
+    local bytes = host.random_hex(len + 4)
+    for i = 1, string.len(bytes), 2 do
+      local byte = tonumber(string.sub(bytes, i, i + 1), 16)
+      if byte < 252 then
+        local idx = byte % 36 + 1
+        table.insert(res, string.sub(chars, idx, idx))
+        if #res == len then break end
+      end
+    end
   end
   return table.concat(res)
 end
@@ -200,8 +207,8 @@ function crypto.rsa_encrypt_pk(pkData)
 end
 
 -- 计算 t1 (AES 加密 |clienttime_ms)
-function crypto.calc_t1(timeMs)
-  local raw = "|" .. tostring(timeMs)
+function crypto.calc_t1(timeMs, previous)
+  local raw = tostring(previous or "") .. "|" .. tostring(timeMs)
   return crypto.aes_cbc_encrypt(raw, config.liteT1Key, config.liteT1Iv)
 end
 

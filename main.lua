@@ -38,28 +38,32 @@ function plugin.call(operation, args)
   if operation == "session" then
     return account.session()
   elseif operation == "logout" then
+    playlists.clear()
     return account.logout()
   elseif operation == "qrKey" then
     return account.qrKey()
   elseif operation == "qrUrl" then
     return account.qrUrl(args)
   elseif operation == "qrCheck" then
-    return account.qrCheck(args)
+    local status = account.qrCheck(args)
+    if status == 803 then playlists.clear() end
+    return status
   elseif operation == "sendCaptcha" then
     local ok, res = pcall(function() return account.sendCaptcha(args) end)
     if not ok then
       local transport = require("kgm.transport")
-      transport.debugLog("FATAL sendCaptcha: " .. tostring(res))
-      return { error = { code = 500, message = tostring(res) } }
+      transport.debugLog("sendCaptcha failed")
+      return { error = { code = 500, message = "发送验证码失败" } }
     end
     return res
   elseif operation == "loginCaptcha" then
     local ok, res = pcall(function() return account.loginCaptcha(args) end)
     if not ok then
       local transport = require("kgm.transport")
-      transport.debugLog("FATAL loginCaptcha: " .. tostring(res))
+      transport.debugLog("loginCaptcha failed")
       return nil
     end
+    if res and res.id then playlists.clear() end
     return res
   end
 
@@ -74,7 +78,7 @@ function plugin.call(operation, args)
     local ok, res = pcall(function() return catalog.lyrics(args) end)
     if not ok then
       local transport = require("kgm.transport")
-      transport.debugLog("FATAL lyrics crash: " .. tostring(res))
+      transport.debugLog("lyrics failed")
       -- 不能返回空表：宿主会把空列表判定为「纯音乐」并永久写盘缓存，
       -- 之后连插件都不再询问，用户将永远看不到歌词。抛 code 70 让宿主保持可重试。
       error("Gateway code 70", 0)
@@ -84,7 +88,7 @@ function plugin.call(operation, args)
     local ok, res = pcall(function() return catalog.comments(args) end)
     if not ok then
       local transport = require("kgm.transport")
-      transport.debugLog("FATAL comments crash: " .. tostring(res))
+      transport.debugLog("comments failed")
       return { total = 0, hasMore = false, hot = {}, latest = {} }
     end
     return res

@@ -43,6 +43,8 @@ local config = {
   liteT1Iv = "04bd09a46d8add98",
   liteT2Key = "fd14b35e3f81af3817a20ae7adae7020",
   liteT2Iv = "17a20ae7adae7020",
+  liteAppKey = "c24f74ca2820225badc01946dba4fdf7",
+  liteAppIv = "adc01946dba4fdf7",
   t2FixedHash = "0f607264fc6318a92b9e13c65db7cd3c"
 }
 

@@ -1,9 +1,24 @@
 local models = require("kgm.models")
 local transport = require("kgm.transport")
+local auth = require("kgm.session")
 
 local playlists = {}
 local pageSize = 100
 local snapshot
+
+local function failure(code)
+  return { error = { code = tonumber(code) or 502 } }
+end
+
+local function signedIn()
+  local s = transport.getSession()
+  if s.userId and s.userId ~= "0" and s.token and s.token ~= "" then return s end
+end
+
+local function validId(id)
+  local n = tonumber(id)
+  return n and n > 0 and math.floor(n) == n and tostring(n) == tostring(id)
+end
 
 local function appendAll(target, source)
   for _, value in ipairs(source) do
@@ -18,22 +33,11 @@ local function loadLists(session)
   local started = host.now()
   for page = 1, 200 do
     if host.now() - started > 20000 then return nil, 504 end
-    local res = transport.request({
-      method = "POST",
-      path = "/v7/get_all_list",
-      router = "cloudlist.service.kugou.com",
-      params = { plat = "1" },
-      body = {
-        userid = session.userId, token = session.token, total_ver = 979,
-        type = 2, page = page, pagesize = pageSize
-      }
+    local data, err = auth.read("/v7/get_all_list", {
+      total_ver = 979, type = 2, page = page, pagesize = pageSize
     })
-    local data = res and res.data
-    if not res or tonumber(res.status) ~= 1 or type(data) ~= "table" or type(data.info) ~= "table" then
-      return nil, 502
-    end
+    if not data then return nil, err end
     local rows = data.info
-    if data.userid and tostring(data.userid) ~= session.userId then return nil, 409 end
     if data.list_count ~= nil then
       local n = tonumber(data.list_count)
       if not n or n < 0 or (total and total ~= n) then return nil, 502 end
@@ -41,7 +45,7 @@ local function loadLists(session)
     end
     local before = count
     for _, raw in ipairs(rows) do
-      if type(raw) ~= "table" or not tonumber(raw.listid) or tonumber(raw.listid) <= 0 then
+      if not validId(raw.listid) then
         return nil, 502
       end
       local id = tostring(raw.listid)
@@ -82,14 +86,12 @@ local function current(session, reload)
 end
 
 function playlists.list(args)
-  local session = transport.getSession()
-  if session.userId == "0" or not session.token or session.token == "" then
-    return { error = { code = 401 } }
-  end
+  local session = signedIn()
+  if not session then return failure(401) end
   local offset = math.max(0, math.floor(tonumber(args.offset) or 0))
   local limit = math.max(1, math.floor(tonumber(args.limit) or 50))
   local lists, code = current(session, offset == 0)
-  if not lists then return { error = { code = code } } end
+  if not lists then return failure(code) end
   local items = {}
   for i = offset + 1, math.min(offset + limit, #lists.items) do
     table.insert(items, lists.items[i])
@@ -98,37 +100,23 @@ function playlists.list(args)
 end
 
 function playlists.find(id)
-  local session = transport.getSession()
-  if session.userId == "0" or not session.token or session.token == "" then return nil end
+  local session = signedIn()
+  if not session then return nil end
   local lists = current(session, false)
   return lists and lists.byId[id]
-end
-
-local function failure(code)
-  return { error = { code = tonumber(code) or 502 } }
-end
-
-local function signedIn()
-  local s = transport.getSession()
-  if s.userId and s.userId ~= "0" and s.token and s.token ~= "" then return s end
-end
-
-local function validId(id)
-  local n = tonumber(id)
-  return n and n > 0 and math.floor(n) == n and tostring(n) == tostring(id)
 end
 
 -- 变更操作只提交一次。服务器返回不确定时，仅允许回查。
 local function write(session, path, body)
   body.userid, body.token = session.userId, session.token
-  local res = transport.request({
+  local res, http = transport.request({
     method = "POST", path = path,
     params = { last_time = tostring(math.floor(host.now() / 1000)), last_area = "gztx" },
     body = body
   })
   snapshot = nil
-  if not res or tonumber(res.status) ~= 1 then
-    return nil, res and (res.error_code or res.errcode)
+  if not auth.success(res) then
+    return nil, http or (res and (res.error_code or res.errcode))
   end
   return type(res.data) == "table" and res.data or {}
 end
@@ -183,6 +171,11 @@ end
 
 -- fileid 只在一个账号的一份歌单内有效，禁止普通歌单覆盖红心映射。
 local favoriteSession, favoriteUser, favoriteIds
+function playlists.clear()
+  snapshot, justCreated = nil, nil
+  favoriteSession, favoriteUser, favoriteIds = nil, nil, nil
+end
+
 local function favoriteMap(session)
   if session ~= favoriteSession or session.userId ~= favoriteUser then
     favoriteSession, favoriteUser, favoriteIds = session, session.userId, {}
@@ -190,18 +183,30 @@ local function favoriteMap(session)
   return favoriteIds
 end
 
-local function readSongs(session, id, page, limit)
-  local res = transport.request({
-    method = "POST", path = "/v4/get_list_all_file", router = "cloudlist.service.kugou.com",
-    body = {
-      listid = tonumber(id), userid = session.userId, token = session.token, type = 0,
-      page = page, pagesize = limit, area_code = 1, allplatform = 1,
-      show_cover = 1, show_relate_goods = 0
-    }
+local function readSongs(id, page, limit)
+  local data, code = auth.read("/v4/get_list_all_file", {
+    listid = tonumber(id), type = 0, page = page, pagesize = limit,
+    area_code = 1, allplatform = 1, show_cover = 1, show_relate_goods = 0
   })
-  if not res or tonumber(res.status) ~= 1 or type(res.data) ~= "table"
-    or type(res.data.info) ~= "table" then return nil, 502 end
-  return res.data.info
+  if not data then return nil, code end
+  return data.info
+end
+
+function playlists.privateSongs(id, page, limit)
+  local rows, code = readSongs(id, page, limit)
+  local s = transport.getSession()
+  local known = snapshot and snapshot.session == s and snapshot.byId[id]
+  if not rows then
+    if known then return failure(code) end
+    return nil
+  end
+  if #rows == 0 and not known then return nil end
+  local songs = {}
+  for _, item in ipairs(rows) do
+    local song = models.song(item)
+    if song then table.insert(songs, song) end
+  end
+  return models.reverseList(songs)
 end
 
 function playlists.favorites(args)
@@ -209,7 +214,7 @@ function playlists.favorites(args)
   if not session then return failure(401) end
   local limit = math.max(1, tonumber(args.limit) or 100)
   local page = math.floor((tonumber(args.offset) or 0) / limit) + 1
-  local rows, code = readSongs(session, "2", page, limit)
+  local rows, code = readSongs("2", page, limit)
   if not rows then return failure(code) end
   local ids = favoriteMap(session)
   local songs = {}
@@ -284,7 +289,7 @@ local function addSongs(session, id, hashes)
   added(result.info, pending, ids)
   -- 重复歌曲有时不出现在新增明细中。只在能确认所有目标歌曲都存在时返回成功。
   if next(pending) then
-    local rows, err = readSongs(session, id, 1, 500)
+    local rows, err = readSongs(id, 1, 500)
     if not rows then return failure(err) end
     added(rows, pending, ids)
     if next(pending) then return failure(409) end
@@ -328,7 +333,7 @@ function playlists.setFavorite(args)
       list_ver = 0, data = { { fileid = ids[hash] } }
     }
   })
-  if not res or tonumber(res.status) ~= 1 then return failure(502) end
+  if not auth.success(res) then return failure(502) end
   ids[hash] = nil
   return true
 end
