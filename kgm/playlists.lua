@@ -2,6 +2,7 @@ local models = require("kgm.models")
 local transport = require("kgm.transport")
 local auth = require("kgm.session")
 local covers = require("kgm.playlist_covers")
+local sync = require("kgm.playlist_sync")
 local trackPages = require("kgm.track_pages")
 
 local playlists = {}
@@ -160,7 +161,7 @@ local function readSongs(id, page, limit, optional)
     area_code = 1, allplatform = 1, show_cover = 1, show_relate_goods = 0
   }, optional)
   if not data then return nil, code end
-  return data.info
+  return data.info, nil, tonumber(data.count)
 end
 
 local function listPage(args, key)
@@ -307,6 +308,7 @@ function playlists.clear()
   favoriteSession, favoriteUser, favoriteList, favoriteIds = nil, nil, nil, nil
   models.clearSongMetadata()
   trackPages.clear()
+  sync.clear()
   covers.clear()
 end
 
@@ -330,12 +332,13 @@ end
 local function songPage(session, id, args, ids)
   local size = math.max(1, math.floor(tonumber(args.limit) or pageSize))
   local lists = snapshot and snapshot.session == session and snapshot.userId == session.userId and snapshot
-  local known = ids or (lists and lists.byId[id]) or recentCreation(session, id)
+  local entry = not ids and sync.lookup(session, lists, id)
+  local known = ids or entry or (lists and lists.byId[id]) or recentCreation(session, id)
   local fallback = false
   local key = (ids and "favorites:" or "private:") .. id
   local songs = trackPages.read(key, args, size, function(first, limit)
     local page = math.floor(first / limit) + 1
-    local rows, code = readSongs(id, page, limit)
+    local rows, code = sync.read(entry, id, page, limit, readSongs)
     if not known and first == 0 and (not rows or #rows == 0) then fallback = true end
     if not rows then return nil, nil, code end
     if lists and not ids and page == 1 and limit == pageSize then
@@ -368,20 +371,21 @@ function playlists.favorites(args)
   return songPage(session, id, args, favoriteMap(session, id))
 end
 
-local function added(rows, pending, ids)
+local function added(rows, pending, ids, readBack)
   if type(rows) ~= "table" then return end
   for _, entry in ipairs(rows) do
     if type(entry) == "table" then
       local key = string.lower(tostring(entry.hash or ""))
+      if readBack and not pending[key] then key = string.lower(models.songHash(entry) or "") end
       if pending[key] and validId(entry.fileid) then
         pending[key] = nil
-        if ids then ids[key] = entry.fileid end
+        ids[key] = entry.fileid
       end
     end
   end
 end
 
-local function addSongs(session, id, hashes, favorite, coverInfo)
+local function addSongs(session, id, hashes, favorite, lists)
   if type(hashes) ~= "table" or #hashes == 0 then return failure(400) end
   local pending, data, missing = {}, {}, {}
   for _, hash in ipairs(hashes) do
@@ -427,7 +431,7 @@ local function addSongs(session, id, hashes, favorite, coverInfo)
     transport.debugLog("add_song mismatched list")
     return failure(409)
   end
-  local ids = favorite and favoriteMap(session, id) or nil
+  local ids = favorite and favoriteMap(session, id) or {}
   added(result.info, pending, ids)
   local confirmed = not next(pending) and #data == 1 and data[1].hash
   local readBack
@@ -439,7 +443,7 @@ local function addSongs(session, id, hashes, favorite, coverInfo)
       if attempt > 1 and host.sleep then host.sleep(350) end
       local rows, err = readSongs(id, 1, 500)
       if not rows then return failure(err) end
-      added(rows, pending, ids)
+      added(rows, pending, ids, true)
       if not next(pending) then
         readBack = rows
         break
@@ -450,7 +454,14 @@ local function addSongs(session, id, hashes, favorite, coverInfo)
       return failure(409)
     end
   end
-  if coverInfo then covers.added(session, id, coverInfo, confirmed, readBack) end
+  if lists then
+    local fresh = recentCreation(session, id)
+    local gid = lists.gidsById[id] or (fresh and fresh.gid)
+    sync.added(lists, id, gid, ids, result.count)
+    local info = lists.coverInfo[id]
+    if not lists.byId[id] then info = { count = 0, gid = gid } end
+    if info then covers.added(session, id, info, confirmed, readBack) end
+  end
   return true
 end
 
@@ -471,9 +482,7 @@ function playlists.add(args)
     transport.debugLog("add_song blocked: unknown list")
     return failure(404)
   end
-  local info = lists.coverInfo[id]
-  if not item then info = { count = 0 } end
-  return addSongs(session, id, args.songs, false, info)
+  return addSongs(session, id, args.songs, false, lists)
 end
 
 function playlists.setFavorite(args)

@@ -67,6 +67,7 @@ function models.songHash(raw)
     local value = raw[field]
     if type(value) == "string" and value ~= "" and not value:find("[ \t\r\n]") then return value end
   end
+  return nil
 end
 
 -- 歌曲实体转换
@@ -300,7 +301,7 @@ local function canEdit(raw, session, fresh)
   local gid = models.collectionGid(raw.list_create_gid)
   local global = models.collectionGid(raw.global_collection_id)
   if fresh then
-    if tonumber(raw.is_def or 0) ~= 0 or raw.isFavorites then return false end
+    if tonumber(raw.is_def or 0) ~= 0 or raw.isFavorites == true or tonumber(raw.isFavorites) == 1 then return false end
     if fresh.gid and ((gid and gid ~= fresh.gid) or (global and global ~= fresh.gid)) then
       return false
     end
