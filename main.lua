@@ -1,6 +1,7 @@
 local account = require("kgm.account")
 local catalog = require("kgm.catalog")
 local discover = require("kgm.discover")
+local playlists = require("kgm.playlists")
 
 local plugin = {}
 
@@ -104,7 +105,7 @@ function plugin.call(operation, args)
   if operation == "homeFeed" then
     return discover.homeFeed()
   elseif operation == "playlists" then
-    return discover.playlists(args)
+    return playlists.list(args)
   elseif operation == "favorites" then
     return discover.favorites(args)
   elseif operation == "setFavorite" then

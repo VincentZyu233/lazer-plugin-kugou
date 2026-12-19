@@ -168,58 +168,6 @@ function discover.homeFeed()
   }
 end
 
--- 用户个人歌单列表 (playlists) - 对应酷狗云端自建与收藏歌单 (/v7/get_all_list)
-function discover.playlists(args)
-  local session = transport.getSession()
-  if not session or not session.userId or session.userId == "0" or not session.token or session.token == "" then
-    transport.debugLog("discover.playlists: no session, return empty")
-    return {}
-  end
-
-  local limit = tonumber(args and args.limit or 50)
-  local offset = tonumber(args and args.offset or 0)
-  local page = math.floor(offset / limit) + 1
-
-  transport.debugLog("discover.playlists start page=" .. tostring(page) .. " limit=" .. tostring(limit))
-
-  local res, err = transport.request({
-    method = "POST",
-    path = "/v7/get_all_list",
-    params = {
-      plat = "1",
-      userid = tostring(session.userId),
-      token = session.token
-    },
-    body = {
-      userid = tostring(session.userId),
-      token = session.token,
-      total_ver = 979,
-      type = 2,
-      page = page,
-      pagesize = limit
-    },
-    router = "cloudlist.service.kugou.com"
-  })
-
-  local list = {}
-  local info = res and res.data and res.data.info
-  if info and type(info) == "table" then
-    for _, item in ipairs(info) do
-      -- 剔除“我喜欢” (is_def == 2)，因为宿主通过 favorites 单独管理并在置顶以特权显示
-      local isDef = tonumber(item.is_def or 0)
-      if isDef ~= 2 then
-        local p = models.playlist(item, session)
-        if p and p.id and p.id ~= "" then
-          table.insert(list, p)
-        end
-      end
-    end
-  end
-
-  transport.debugLog("discover.playlists done count=" .. tostring(#list) .. " err=" .. tostring(err))
-  return list
-end
-
 -- 收藏歌曲列表 (favorites) - 对应酷狗云端“我喜欢”歌单 (listid = 2)
 function discover.favorites(args)
   local session = transport.getSession()

@@ -232,11 +232,11 @@ function models.playlist(raw, currentSession)
   end
 
   local owner = raw.list_create_username or raw.nickname or raw.username or raw.user_name
-  local isMine = raw.is_mine == 1 or raw.type == 0
-  if currentSession and currentSession.userName and currentSession.userName ~= "" and owner == currentSession.userName then
-    isMine = true
-  end
-  local writable = raw.writable == true or isMine
+  -- 昵称可以重复。仅对本人云端列表中明确归属当前账号的歌单开放编辑。
+  local creator = tostring(raw.list_create_userid or "0")
+  local writable = currentSession ~= nil and tonumber(raw.type) == 0
+    and (creator == "0" or creator == "" or creator == currentSession.userId)
+    and tonumber(raw.is_mine) ~= 0 and raw.list_create_gid ~= ""
 
   return {
     id = tostring(raw.listid or raw.specialid or raw.id or ""),
@@ -246,7 +246,7 @@ function models.playlist(raw, currentSession)
     songCount = tonumber(raw.count or raw.m_count or raw.song_count or raw.songcount or raw.total or 0),
     owner = owner and tostring(owner) or nil,
     writable = writable,
-    isPublic = raw.is_pri ~= 1,
+    isPublic = tonumber(raw.is_pri) ~= 1,
     isFavorites = raw.isFavorites == true or tonumber(raw.is_def or 0) == 2
   }
 end

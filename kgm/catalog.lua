@@ -3,6 +3,7 @@ local crypto = require("kgm.crypto")
 local transport = require("kgm.transport")
 local models = require("kgm.models")
 local discover = require("kgm.discover")
+local playlists = require("kgm.playlists")
 local krc = require("kgm.krc")
 
 local catalog = {}
@@ -551,37 +552,8 @@ function catalog.playlist(args)
     }
   end
 
-  local session = transport.getSession()
-
-  -- 1. 优先从用户个人歌单中比对查找
-  if session and session.userId and session.userId ~= "0" and session.token and session.token ~= "" then
-    local res, err = transport.request({
-      method = "POST",
-      path = "/v7/get_all_list",
-      params = {
-        plat = "1",
-        userid = tostring(session.userId),
-        token = session.token
-      },
-      body = {
-        userid = tostring(session.userId),
-        token = session.token,
-        total_ver = 979,
-        type = 2,
-        page = 1,
-        pagesize = 100
-      },
-      router = "cloudlist.service.kugou.com"
-    })
-    local info = res and res.data and res.data.info
-    if info and type(info) == "table" then
-      for _, item in ipairs(info) do
-        if tostring(item.listid) == specialId then
-          return models.playlist(item, session)
-        end
-      end
-    end
-  end
+  local own = playlists.find(specialId)
+  if own then return own end
 
   -- 2. 公共歌单详情
   local res, err = transport.request({
